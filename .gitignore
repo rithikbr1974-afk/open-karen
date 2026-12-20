@@ -1,0 +1,18 @@
+# secrets
+.env
+client_secret*.json
+credentials*.json
+token*.json
+# local, made by SETUP.bat or while Karen runs
+.venv/
+.python/
+__pycache__/
+models/*
+!models/karen.vrm
+logs/
+data/
+voice_tests/
+settings.json
+ui/avatar/
+ui/hands_assets/
+tools/
