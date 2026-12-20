@@ -64,7 +64,10 @@ def adb(*args, timeout=20, binary=False):
         raise RuntimeError(adbguard.MESSAGE)
     device = _dev or _serial("main")
     cmd = [exe] + (["-s", device] if device else []) + list(args)
-    r = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=0x08000000)
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=0x08000000)
+    except subprocess.TimeoutExpired:  # a failure the callers can read, never an exception
+        return b"" if binary else f"adb {' '.join(args[:2])} timed out after {timeout} s."
     return r.stdout if binary else (r.stdout + r.stderr).decode("utf-8", "replace").strip()
 
 
@@ -76,7 +79,11 @@ def _attached():
     exe = _adb_exe()
     if not exe or adbguard.tools_blocked():
         return []
-    out = subprocess.run([exe, "devices"], capture_output=True, text=True, creationflags=0x08000000).stdout
+    try:
+        out = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=10,
+                             creationflags=0x08000000).stdout
+    except subprocess.TimeoutExpired:
+        return []
     return re.findall(r"^(\S+)\tdevice$", out, re.M)
 
 
@@ -95,7 +102,10 @@ def _serial(which="main"):
         hit = next((s for s in seconds if s in ready), "")
         for s in [] if hit else [s for s in seconds if re.fullmatch(r"[\d.]+:\d+", s)]:
             adb_exe = _adb_exe()
-            subprocess.run([adb_exe, "connect", s], capture_output=True, timeout=10, creationflags=0x08000000)
+            try:
+                subprocess.run([adb_exe, "connect", s], capture_output=True, timeout=10, creationflags=0x08000000)
+            except subprocess.TimeoutExpired:
+                continue
             if s in _attached():
                 return s
         return hit or (seconds[0] if seconds else "")
@@ -122,9 +132,9 @@ def _connected():
         return _dev in _attached()
     if _serial("main") in _attached():
         return True
-    services = adb("mdns", "services")
+    services = adb("mdns", "services", timeout=10)
     for addr in re.findall(r"_adb-tls-connect\._tcp\.?\s+([\d.]+:\d+)", services):
-        adb("connect", addr)
+        adb("connect", addr, timeout=10)
     return _serial("main") in _attached()
 
 
@@ -407,7 +417,7 @@ def _tap_send(timeout=25):
     """Tap WhatsApp's send button once its screen is up. Found by reading the screen, and remembered per phone and
     screen. The photo preview's "Restyle with AI" animation can keep the screen reader from ever settling, so
     there a known spot is used."""
-    spots = json.load(open(SPOT)) if os.path.exists(SPOT) else {}
+    spots = _spots()
     end = time.time() + timeout
     while time.time() < end:
         screen = _focus()
@@ -419,7 +429,7 @@ def _tap_send(timeout=25):
         hit = next((i for i in items if i[4] and re.search(r":\s*send$", i[1], re.I)), None)  # "button: Send"
         if hit:
             spots[key] = [hit[2], hit[3]]
-            json.dump(spots, open(SPOT, "w"))
+            _save_spots(spots)
             adb("shell", "input", "tap", str(hit[2]), str(hit[3]))
             return True
         if "MediaComposer" in screen and time.time() > end - timeout + 6:  # the reader can't settle on this screen
@@ -615,6 +625,9 @@ def phone_call(contact: str, sim: int = 0, which: str = "") -> str:
         pick = sims[min(max(sim, 1), len(sims)) - 1]
         adb("shell", "input", "tap", str(pick[2]), str(pick[3]))
     log("call", f"{name} {number}{' [second]' if _dev else ''}")
+    time.sleep(3)
+    if call_state() == "ended":
+        return f"I tried to call {name}, but the call didn't start on your {'second ' if _dev else ''}phone."
     return f"Calling {name}{'' if name == number else f' ({number})'} on your {'second ' if _dev else ''}phone. Say hang up to end it."
 
 
@@ -635,10 +648,25 @@ def call_state():
 SPOT = os.path.join(ROOT, "data", "speaker_spot.json")  # where each phone's in-call Speaker button is
 
 
+def _spots():
+    try:
+        data = json.load(open(SPOT))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_spots(spots):
+    tmp = f"{SPOT}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(spots, f)
+    os.replace(tmp, SPOT)
+
+
 def speakerphone():
     """Tap the in-call screen's Speaker button (not on yet). True if it tapped one. Reading the screen takes ~5 s
     on the old phone, so the button's spot is saved and later calls tap it as soon as the call screen is up."""
-    spots = json.load(open(SPOT)) if os.path.exists(SPOT) else {}
+    spots = _spots()
     key = _dev or "main"
     if key in spots:
         for _ in range(20):
@@ -652,7 +680,7 @@ def speakerphone():
         if hit:
             adb("shell", "input", "tap", str(hit[2]), str(hit[3]))
             spots[key] = [hit[2], hit[3]]
-            json.dump(spots, open(SPOT, "w"))
+            _save_spots(spots)
             return True
         time.sleep(1)
     return False

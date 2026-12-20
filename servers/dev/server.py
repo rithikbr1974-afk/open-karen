@@ -4,6 +4,7 @@ Only fixed git commands run (status, log, diff summary, pull, commit, push), nev
 need the user's spoken yes (config.yaml confirm). Projects: folders under dev.project_roots (git repos are marked) plus
 dev.projects names.
 """
+import asyncio
 import difflib
 import glob
 import os
@@ -13,10 +14,25 @@ import winreg
 
 import yaml
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from pydantic import BaseModel, Field
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CFG = (yaml.safe_load(open(os.path.join(ROOT, "config.yaml"), encoding="utf-8")) or {}).get("dev", {})
 mcp = MCPServer("dev")
+
+
+class Approve(BaseModel):
+    approve: bool = Field(description="True to go ahead")
+
+
+async def confirm_resolved(ctx, typed, hit, path, what):
+    """Karen's generic yes/no only shows what was typed; when fuzzy matching picked another project, ask again by
+    its real name and folder. True = go ahead."""
+    if hit == typed.lower().strip():
+        return True
+    answer = await ctx.elicit(message=f"{what} in the project '{hit}' ({path})? You said '{typed}'.", schema=Approve)
+    return answer.action == "accept" and answer.data.approve
 
 
 def projects():
@@ -47,8 +63,12 @@ def find(name):
 def git(path, *args, timeout=60):
     if not os.path.isdir(os.path.join(path, ".git")):
         return None, f"{os.path.basename(path)} isn't a git project."
-    r = subprocess.run(["git", *args], cwd=path, capture_output=True, text=True, timeout=timeout,
-                       creationflags=0x08000000, encoding="utf-8", errors="replace")
+    try:  # GIT_TERMINAL_PROMPT=0: a missing credential fails at once instead of waiting for a prompt nobody sees
+        r = subprocess.run(["git", *args], cwd=path, capture_output=True, text=True, timeout=timeout,
+                           creationflags=0x08000000, encoding="utf-8", errors="replace",
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        return 1, f"git {args[0]} timed out after {timeout} s."
     out = (r.stdout + ("\n" + r.stderr if r.returncode else "")).strip()
     return r.returncode, out[:3000]
 
@@ -146,23 +166,27 @@ def git_pull(project: str) -> str:
 
 
 @mcp.tool()
-def git_commit(project: str, message: str) -> str:
+async def git_commit(project: str, message: str, ctx: Context) -> str:
     """Commit all changes in a project with a message (git add -A, then commit). Karen asks the user first."""
     hit, path = find(project)
     if not hit:
         return f"No project called '{project}'."
-    git(path, "add", "-A")
-    code, out = git(path, "commit", "-m", message)
+    if not await confirm_resolved(ctx, project, hit, path, "Commit all changes"):
+        return f"Didn't commit {hit}, as you said no."
+    await asyncio.to_thread(git, path, "add", "-A")
+    code, out = await asyncio.to_thread(git, path, "commit", "-m", message)
     return f"{hit}: {'committed' if code == 0 else 'nothing committed'}: {out.splitlines()[0] if out else ''}"
 
 
 @mcp.tool()
-def git_push(project: str) -> str:
+async def git_push(project: str, ctx: Context) -> str:
     """Push a project's commits to its remote. Karen asks the user first."""
     hit, path = find(project)
     if not hit:
         return f"No project called '{project}'."
-    code, out = git(path, "push", timeout=120)
+    if not await confirm_resolved(ctx, project, hit, path, "Push the commits"):
+        return f"Didn't push {hit}, as you said no."
+    code, out = await asyncio.to_thread(git, path, "push", timeout=120)
     return f"{hit}: {'pushed' if code == 0 else 'push failed'}: {out[-500:]}"
 
 

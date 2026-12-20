@@ -33,6 +33,8 @@ def claims_action(reply):
 
 
 class Brain:
+    SPOKEN_RESULTS = ("pc__operate", "phone__phone_operate")  # tools whose result is already the spoken answer
+
     def __init__(self, backends, system_prompt, max_tokens=300, history_turns=6, private=(), max_rounds=5):
         """backends: list of {name, base_url, key_env, model, params}. Ones without a key in .env are skipped."""
         self.backends = [dict(b, client=OpenAI(base_url=b["base_url"], api_key=os.environ[b["key_env"]],
@@ -98,30 +100,39 @@ class Brain:
 
     def _stream(self, user):
         messages = self._messages(user, details=False)
-        answer, failed = "", ""
-        for i, b in enumerate(self.backends):
-            t = time.time()
-            if self._resting(b, i, self.backends):
-                continue
-            try:
-                stream = b["client"].chat.completions.create(model=b["model"], messages=messages,
-                                                             max_tokens=self.max_tokens, stream=True,
-                                                             **b.get("params", {}))
-                for chunk in stream:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        if not answer:
-                            self.last = {"backend": b["name"], "first": time.time() - t, "failed": failed}
-                            self._ok(b)
-                        answer += chunk.choices[0].delta.content
-                        yield chunk.choices[0].delta.content
-                break
-            except Exception as e:
-                if answer:  # cut off after the first words (already spoken): keep them, don't start a second answer
+        answer, failed, stream = "", "", None
+        try:
+            for i, b in enumerate(self.backends):
+                t = time.time()
+                if self._resting(b, i, self.backends):
+                    continue
+                try:
+                    stream = b["client"].chat.completions.create(model=b["model"], messages=messages,
+                                                                 max_tokens=self.max_tokens, stream=True,
+                                                                 **b.get("params", {}))
+                    for chunk in stream:
+                        if chunk.choices and chunk.choices[0].delta.content:
+                            if not answer:
+                                self.last = {"backend": b["name"], "first": time.time() - t, "failed": failed}
+                                self._ok(b)
+                            answer += chunk.choices[0].delta.content
+                            yield chunk.choices[0].delta.content
                     break
-                if i == len(self.backends) - 1:
-                    raise  # nothing left to try
-                failed += self._failed(b, e)
-        self.turns.append([user, {"role": "assistant", "content": answer}])
+                except Exception as e:
+                    if answer:  # cut off after the first words (already spoken): keep them, don't start a second answer
+                        break
+                    if i == len(self.backends) - 1:
+                        raise  # nothing left to try
+                    failed += self._failed(b, e)
+        finally:
+            # barge-in / Stop closes this generator mid-answer: keep what was said and free the HTTP connection
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if answer:
+                self.turns.append([user, {"role": "assistant", "content": answer}])
 
     def _tool_loop(self, user, tools, run_tool):
         backends = [b for b in self.backends if b["name"] in self.private] or self.backends
@@ -143,6 +154,11 @@ class Brain:
                 except ValueError:
                     args = {}
                 new.append({"role": "tool", "tool_call_id": c.id, "content": run_tool(c.function.name, args)})
+            result = new[-1]["content"]
+            if len(msg.tool_calls) == 1 and msg.tool_calls[0].function.name in self.SPOKEN_RESULTS \
+                    and 0 < len(result) <= 400 and not result.startswith(("The user said no", "Error", "Tool")):
+                answer = result  # the screen agent already wrote a spoken summary: no extra LLM round (~1 s)
+                break
         if not answer:
             answer = "Sorry, that took too many steps. Could you ask in a simpler way?"
         self.last["first"] = llm_s
@@ -154,16 +170,26 @@ class Brain:
         for i, b in enumerate(backends):
             if self._resting(b, i, backends):
                 continue
-            try:
-                return self._call(b, messages, tools, failed)
-            except Exception as e:
-                failed += self._failed(b, e)
-                error = e
-                if self.retry_after(e) is not None:
-                    limited[b["name"]] = self.retry_after(e)
-                if i == len(backends) - 1 and not (limited and min(limited.values()) <= self.patience):
-                    e.karen_failed = failed  # what went wrong on each backend, for the log
-                    raise
+            for attempt in (0, 1):
+                try:
+                    return self._call(b, messages, tools, failed)
+                except Exception as e:
+                    failed += self._failed(b, e)
+                    error = e
+                    wait = self.retry_after(e)
+                    if wait is not None:
+                        limited[b["name"]] = wait
+                    # a short rate limit ("try again in 2 s") beats falling to backends that are out of credits
+                    # (402-rested): wait it out once and ask this one again
+                    later = backends[i + 1:]
+                    if (attempt == 0 and wait is not None and wait <= 5 and later
+                            and all(c.get("rest_until", 0) > time.time() for c in later)):
+                        time.sleep(wait + 0.3)
+                        continue
+                    break
+            if i == len(backends) - 1 and not (limited and min(limited.values()) <= self.patience):
+                error.karen_failed = failed  # what went wrong on each backend, for the log
+                raise error
         # every backend failed, but some only for a few seconds (rate limit): wait for the soonest, try those again
         time.sleep(min(limited.values()) + 0.5)
         for b in sorted((b for b in backends if b["name"] in limited), key=lambda b: limited[b["name"]]):
@@ -230,9 +256,11 @@ class Brain:
         # (2026-10-20..24), so each answer waited the whole timeout before Groq spoke (voice started after ~9 s).
         # A plain APIConnectionError is our own internet being down (it hits every backend at once), so it doesn't
         # count: otherwise Gemini and Groq rested for 10 min after the Wi-Fi came back and paid DeepSeek answered.
-        if code in (429, 500, 502, 503, 504) or "Timeout" in type(e).__name__:
+        # One timeout is enough (each costs the whole timeout, ~9 s, before the next backend speaks); 429/5xx need two.
+        timeout = "Timeout" in type(e).__name__
+        if code in (429, 500, 502, 503, 504) or timeout:
             b["strikes"] = b.get("strikes", 0) + 1
-            if b["strikes"] >= 2:
+            if b["strikes"] >= (1 if timeout else 2):
                 b["rest_until"], b["strikes"] = time.time() + 600, 0
         reason = getattr(e, "code", None)  # e.g. tool_use_failed, rate_limit_exceeded
         return f"{b['name']} failed ({code or type(e).__name__}{' ' + reason if isinstance(reason, str) else ''}), "

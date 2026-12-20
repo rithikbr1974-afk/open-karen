@@ -34,6 +34,8 @@ os.environ.setdefault("CT2_PACKED_GEMM", "0")
 load_dotenv()
 os.environ["PATH"] = os.path.abspath("tools") + os.pathsep + os.environ.get("PATH", "")  # bundled uv/uvx (Google tools)
 os.environ.setdefault("UV_PYTHON_INSTALL_DIR", os.path.abspath(".python"))  # the Python SETUP.bat installed, so uvx starts offline
+os.environ.setdefault("UV_LINK_MODE", "copy")
+os.environ.setdefault("UV_CACHE_DIR", os.path.abspath(".uv-cache"))
 os.makedirs("logs", exist_ok=True)
 LOG = open("logs/karen.log", "a", encoding="utf-8", buffering=1)
 if sys.stdout is None:  # started with pythonw (Windows autostart): no console, so keep the output in a file
@@ -41,7 +43,11 @@ if sys.stdout is None:  # started with pythonw (Windows autostart): no console, 
 SETTINGS = "settings.json"  # choices made in the interface; they override config.yaml
 GREETING = re.compile(r"^(hi|hello|hey|dear|good (morning|afternoon|evening))\b.{0,40},?$", re.I)
 REFERS_BACK = re.compile(r"\b(it|that|this|them|those|these|him|her|one|first|second|third|last|latest|reply|again)\b", re.I)
-YES = re.compile(r"^\W*(yes|yeah|yep|yup|sure|ok|okay|do it|go ahead|send it|confirm|correct|absolutely|please do)\b", re.I)
+# a clear yes only: "ok but change the subject" or "sure, wait" used to count as yes and the email went out
+YES = re.compile(r"^(?!.*\b(but|wait|no|not|don'?t|change|instead|actually|cancel|hold on|stop|edit|except|later)\b)"
+                 r"\W*(yes|yeah|yep|yup|sure|ok|okay|do it|go ahead|send it|confirm|correct|absolutely|please do)\b"
+                 r"(?=\W*$|\s*[,.!]|\s+(please|go|send|do|thanks|thank|confirm|sure|yes|yeah|ok|okay)\b)",
+                 re.I | re.S)
 
 
 SHOW = re.compile(r"\[\[show:\s*(.+?)\]\]")  # a tool asks Karen to open something in her viewer
@@ -61,6 +67,10 @@ SLOWER = re.compile(r"^\W*(karen\W+)?(can you |could you |please )*((say|repeat)
 BARE = re.compile(r"^\W*(karen|karan|got (him|it)|get (him|it|in)|gavin|garham)\W*$", re.I)
 MAP = re.compile(r"\[\[map:\s*([^|\]]+)\|([^|\]]*)\|([^\]]*)\]\]")  # show_map: embed url|title|link
 SAY = re.compile(r"\[\[say:\s*([^|\]]+)\|([^|\]]+)\|(.+?)\]\]", re.S)  # a translation to speak: lang|voice|text
+MARKER_SERVERS = {"show": {"daily", "explore", "files", "friday", "jarvis", "meeting", "pc", "phone"},
+                  "map": {"media"}, "say": {"jarvis"}, "study": {"study"}}
+OPENABLE = {".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".odt", ".ods", ".odp", ".rtf", ".mp3", ".wav", ".m4a",
+            ".ogg", ".flac", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".zip"}  # files show() may open in their own app
 # "that wasn't for you": the Cortex learns the last request wasn't meant for her (no AI call)
 NOT_FOR_ME = re.compile(r"^\W*(karen\W+)?(no\W+)?(that|this|it) (was ?n'?t|was not|is ?n'?t|is not) (meant )?for you"
                         r"|^\W*(karen\W+)?i (was ?n'?t|was not|am not|wasn't) talking to you", re.I)
@@ -153,6 +163,7 @@ class Karen:
         from core.tools import Tools
         self.tools = Tools(c.get("mcp_servers"), c.get("confirm"), log, ask=self.confirm)  # servers can ask mid-task
         self.tools.on_change = lambda: self.ui.call("abilities", self.abilities())
+        self.tools.on_progress = self.progress
         from core.dots import Runner
         self.dots = Runner(c, self.tools, log, announce=self.dot_done, confirm=self.dot_confirm)
         if listen:
@@ -180,7 +191,7 @@ class Karen:
         self.speaker.synth("Yes?")  # warm up and cache
         self.load_face(st.get("face_lock", False))
         if study.is_on():  # study mode survives a restart (its window waits for the page, so not on this thread)
-            threading.Thread(target=self.set_study, args=(True, True), daemon=True).start()
+            threading.Thread(target=self.set_study, args=(True, True, False), daemon=True).start()  # window on first use
         self.push_config()
         self.ui.call("abilities", self.abilities())
         self.ui.call("muted", False)
@@ -474,7 +485,9 @@ class Karen:
         if kind == "talk" and self.speaker:
             self.speaker.stop_event.set()  # talking over Karen cuts her off
         self.actions.put((kind, value))
-        if self.mic:
+        # a reminder or a message must not cut off his request or turn his spoken "yes" into a no: those wait in the
+        # queue until the conversation ends (the loop takes queued actions first); a ringing call can't wait
+        if self.mic and (kind not in ("announce", "message") or self.idle):
             self.mic.interrupt.set()
 
     def on_wake(self, audio):
@@ -695,7 +708,11 @@ class Karen:
         if target.startswith(("http://", "https://")):
             url = target
         elif os.path.exists(target):
-            if os.path.splitext(target)[1].lower() not in VIEWABLE:
+            ext = os.path.splitext(target)[1].lower()
+            if ext not in VIEWABLE:
+                if ext not in OPENABLE:  # never programs, scripts or shortcuts, whoever asked
+                    log("show", f"refused to open {target}")
+                    return
                 os.startfile(target)  # Word, Excel, PowerPoint...
                 log("show", f"opened {target}")
                 return
@@ -754,7 +771,7 @@ class Karen:
         self.ui.call("meeting", {"on": bool(st.get("on")), "since": st.get("since"), "source": st.get("source", "")})
 
     # ---------------------------------------------------------------- study mode (core/study.py)
-    def set_study(self, on, quiet=False):
+    def set_study(self, on, quiet=False, window=True):
         """Study mode on/off: black and yellow, called "Mam" (her own wake model once trained), the study window.
         Returns what she says."""
         from core import study
@@ -768,7 +785,8 @@ class Karen:
         elif not on and getattr(self, "karen_wake", None):
             self.wake, self.karen_wake = self.karen_wake, None
         self.ui.call("study", on)
-        self.ui.study_window(on, self.controls)
+        if window or not on:
+            self.ui.study_window(on, self.controls)
         log("study", "on" if on else "off")
         if quiet:
             return None
@@ -789,6 +807,9 @@ class Karen:
         if not study.is_on():
             self.set_study(True, quiet=True)
             time.sleep(1.5)  # let the window load before the first call
+        elif not getattr(self.ui, "study", True):  # on since start-up, window not opened yet
+            self.ui.study_window(True, self.controls)
+            time.sleep(1.5)
         self.ui.study_call(what, data)
 
     def add_attachments(self, paths):
@@ -831,6 +852,12 @@ class Karen:
             self.push_meeting()
         if "ACTION REQUIRED" in result and "Authorization URL" in result:
             raise NeedsSignIn()
+        # Markers are obeyed only from the servers that make them: tool results also carry untrusted text (an email,
+        # a web page) and a planted [[show: C:\...\x.lnk]] must not open anything.
+        server = name.split("__", 1)[0]
+        for kind, pattern in (("study", STUDY), ("show", SHOW), ("map", MAP), ("say", SAY)):
+            if server not in MARKER_SERVERS[kind]:
+                result = pattern.sub("", result)
         for what in STUDY.findall(result):  # a study tool made a visual or a lesson: the study window shows it
             self.study_show(what.strip())
         result = STUDY.sub("(now shown in the study window)", result)
@@ -872,6 +899,13 @@ class Karen:
     def dot_status(self):
         from core import dots
         return {"running": list(self.dots.running.values()), "recent": dots.runs()[-8:]}
+
+    def progress(self, server, message):
+        """A long tool's step (the screen agent's "Opening the search box"): shown on the Island as it happens."""
+        log("step", f"{server}: {message}")
+        island = getattr(self.ui, "island", None)
+        if island:
+            island.note(message)
 
     def confirm(self, question):
         """Spoken yes/no (or the YES/NO buttons). Anything but a clear yes cancels."""
@@ -962,26 +996,35 @@ class Karen:
         """Audio levels ~15x a second and system stats once a second, for the interface."""
         import psutil
         drive = os.environ.get("SystemDrive", "C:") + "\\"
-        n, last = 0, None
+        n, last, errors = 0, None, set()
         while True:
-            mic = 0.0 if self.muted else min(1.0, self.mic.level * 3)
-            voice = min(1.0, self.speaker.level * 5)
-            levels = (round(mic, 2) if mic > 0.01 else 0.0, round(voice, 2) if voice > 0.01 else 0.0)
-            if levels != last:  # each call is a WebView round trip: send only changes
-                self.ui.call("level", *levels)
-                last = levels
-            if n % 15 == 0:  # every ~1 s: HIIT/Pomodoro announcements need to be on time
-                self.check_reminders()
-            if n % 75 == 0:  # every ~5 s
-                self.dots.tick()  # scheduled Dot tasks
-            if n % 15 == 0:
-                bat = psutil.sensors_battery()
-                up = int(time.time() - self.started) // 60
-                self.ui.call("stats", {"cpu": psutil.cpu_percent(), "ram": psutil.virtual_memory().percent,
-                                       "bat": bat.percent if bat else None, "plugged": bat.power_plugged if bat else True,
-                                       "disk": psutil.disk_usage(drive).percent, "uptime": f"{up // 60}h {up % 60}m"})
-            n += 1
+            try:
+                n, last = self._tick(n, last, psutil, drive)
+            except Exception as e:  # one bad reminder or Dot used to stop reminders, schedules and meters for good
+                if repr(e)[:80] not in errors:
+                    errors.add(repr(e)[:80])
+                    log("error", f"ticker: {e!r}\n{tail_trace()}")
+                n += 1
             time.sleep(0.066)
+
+    def _tick(self, n, last, psutil, drive):
+        mic = 0.0 if self.muted else min(1.0, self.mic.level * 3)
+        voice = min(1.0, self.speaker.level * 5)
+        levels = (round(mic, 2) if mic > 0.01 else 0.0, round(voice, 2) if voice > 0.01 else 0.0)
+        if levels != last:  # each call is a WebView round trip: send only changes
+            self.ui.call("level", *levels)
+            last = levels
+        if n % 15 == 0:  # every ~1 s: HIIT/Pomodoro announcements need to be on time
+            self.check_reminders()
+        if n % 75 == 0:  # every ~5 s
+            self.dots.tick()  # scheduled Dot tasks
+        if n % 15 == 0:
+            bat = psutil.sensors_battery()
+            up = int(time.time() - self.started) // 60
+            self.ui.call("stats", {"cpu": psutil.cpu_percent(), "ram": psutil.virtual_memory().percent,
+                                   "bat": bat.percent if bat else None, "plugged": bat.power_plugged if bat else True,
+                                   "disk": psutil.disk_usage(drive).percent, "uptime": f"{up // 60}h {up % 60}m"})
+        return n + 1, last
 
     def set_setting(self, key, value):
         from core.wake import OwwWake, PersonalWake

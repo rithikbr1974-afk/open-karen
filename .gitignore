@@ -15,4 +15,6 @@ voice_tests/
 settings.json
 ui/avatar/
 ui/hands_assets/
+.uv-cache/
+# uv.exe/uvx.exe: in the release zip, SETUP.bat downloads them for a git clone
 tools/

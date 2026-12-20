@@ -229,6 +229,12 @@ def press_remote(device: str, button: str, times: int = 1) -> str:
         return "The AC isn't pressed button by button: use ac_on, ac_set or ac_off."
     ir = [k for k in IR_CATS if k != "infrared_ac"]
     dev = find(device, ir)
+    if is_high_power(dev):  # an IR water heater etc.: only through power_device, which Karen confirms first
+        return f"{dev['name']} is high-power: use power_device, so the user confirms first."
+    return press(dev, button, times)
+
+
+def press(dev, button, times=1):
     keys = functions(dev)
     b = norm(button)
     times = max(1, min(int(times or 1), 10))
@@ -377,6 +383,11 @@ def switch_code(dev):
     raise TuyaError(f"{dev['name']} has no on/off switch I can use.")
 
 
+def ir_power_key(ir, on):
+    keys = functions(ir)
+    return ("PowerOn" if on else "PowerOff") if ("PowerOn" in keys and "PowerOff" in keys) else "Power"
+
+
 @mcp.tool()
 @guarded
 def switch_device(name: str, on: bool) -> str:
@@ -393,9 +404,9 @@ def switch_device(name: str, on: bool) -> str:
             ir = find(name, [k for k in IR_CATS if k != "infrared_ac"])
         except TuyaError:
             raise
-        keys = functions(ir)
-        key = ("PowerOn" if on else "PowerOff") if ("PowerOn" in keys and "PowerOff" in keys) else "Power"
-        return press_remote(ir["name"], key)
+        if is_high_power(ir):
+            return f"{ir['name']} is high-power: use power_device, so the user confirms first."
+        return press(ir, ir_power_key(ir, on))
     if is_high_power(dev):
         return f"{dev['name']} is high-power: use power_device, so the user confirms first."
     send(dev, [{"code": switch_code(dev), "value": bool(on)}], "switch")
@@ -406,7 +417,11 @@ def switch_device(name: str, on: bool) -> str:
 @guarded
 def power_device(name: str, on: bool) -> str:
     """Turn a high-power Wi-Fi device in the Tuya app (geyser, heater, iron, pump, ...) on or off. Karen asks first."""
-    dev = wifi_device(name)
+    try:
+        dev = wifi_device(name)
+    except TuyaError:  # an IR remote (water heater...): its on/off button
+        ir = find(name, [k for k in IR_CATS if k != "infrared_ac"])
+        return press(ir, ir_power_key(ir, on))
     send(dev, [{"code": switch_code(dev), "value": bool(on)}], "power")
     return f"{dev['name']} is {'on' if on else 'off'}."
 

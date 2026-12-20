@@ -72,18 +72,19 @@ class Ducker:
             self.recover()  # never duck something that an earlier, interrupted run left turned down
             for name, vol in self._sessions():
                 before = vol.GetMasterVolume()
-                self.saved[name] = (vol, before)
+                self.saved.setdefault(name, []).append((vol, before))  # one program can have several sessions
                 vol.SetMasterVolume(before * self.level, None)
-            self._write({n: b for n, (_, b) in self.saved.items()})
+            self._write({n: max(b for _, b in s) for n, s in self.saved.items()})
         except Exception:
             pass  # ducking is a nicety; never let it break listening
 
     def restore(self):
-        for vol, before in self.saved.values():
-            try:
-                vol.SetMasterVolume(before, None)
-            except Exception:
-                pass  # that app closed meanwhile
+        for sessions in self.saved.values():
+            for vol, before in sessions:
+                try:
+                    vol.SetMasterVolume(before, None)
+                except Exception:
+                    pass  # that app closed meanwhile
         self.saved.clear()
         self._write({})
 
@@ -133,19 +134,58 @@ class Mic:
         self.min_chunks = min_speech_ms * RATE // 1000 // CHUNK
         self.max_chunks = int(max_utterance_s * RATE) // CHUNK
         self.pre_roll = pre_roll_ms * RATE // 1000 // CHUNK
-        self.q = queue.Queue()
+        # ~10 s: while Karen is muted nothing drains the queue (it grew ~230 MB an hour); the oldest chunk is dropped
+        self.q = queue.Queue(maxsize=320)
         self.taps = []  # extra listeners on the same stream (the Cortex's ear)
         self.level = 0.0  # peak of the latest chunk, for the UI
         self.interrupt = threading.Event()
         self.finish = threading.Event()  # the island's ✓: stop listening now and use what was said so far
+        self.device = device
+        self.last_chunk = time.time()
+        self._open(device)
+
+    def _open(self, device):
         self.stream = sd.InputStream(samplerate=RATE, channels=1, dtype="float32",
                                      blocksize=CHUNK, device=device, callback=self._callback)
         self.stream.start()
 
+    def _revive(self):
+        """Headset unplugged: the callbacks stop and read() would wait forever. Reopen the stream (the configured
+        device first, then the Windows default)."""
+        if time.time() - self.last_chunk < 2:
+            return
+        try:
+            if self.stream.active:
+                return
+        except Exception:
+            pass  # a closed stream raises: that is "not active"
+        self.last_chunk = time.time()  # next try in 2 s, not in a tight loop
+        print("mic: no audio for 2 s and the stream is stopped, reopening", flush=True)
+        try:
+            self.stream.close()
+        except Exception:
+            pass
+        for device in (self.device, None):
+            try:
+                self._open(device)
+                print(f"mic: reopened ({'configured device' if device == self.device else 'Windows default'})",
+                      flush=True)
+                return
+            except Exception as e:
+                print(f"mic: could not open {device!r}: {e}", flush=True)
+
     def _callback(self, indata, frames, time_info, status):
         chunk = indata[:, 0].copy()
         self.level = float(np.abs(chunk).max())
-        self.q.put(chunk)
+        self.last_chunk = time.time()
+        try:
+            self.q.put_nowait(chunk)
+        except queue.Full:  # never block PortAudio's thread: drop the oldest chunk instead
+            try:
+                self.q.get_nowait()
+                self.q.put_nowait(chunk)
+            except (queue.Empty, queue.Full):
+                pass
         for tap in self.taps:
             try:
                 tap.put_nowait(chunk)
@@ -160,8 +200,11 @@ class Mic:
 
     def flush(self):
         """Drop audio captured while Karen was talking or thinking."""
-        while not self.q.empty():
-            self.q.get_nowait()
+        try:
+            while not self.q.empty():
+                self.q.get_nowait()
+        except queue.Empty:  # the callback dropped the last one first
+            pass
         self.vad.reset()
 
     def read(self):
@@ -172,6 +215,7 @@ class Mic:
             try:
                 chunk = self.q.get(timeout=0.2)
             except queue.Empty:
+                self._revive()
                 continue
             if len(chunk) == CHUNK:
                 return chunk
@@ -198,6 +242,7 @@ class Mic:
                 chunk = self.q.get(timeout=0.2)
             except queue.Empty:
                 chunk = None
+                self._revive()
             if not speech and timeout and time.time() - start > timeout:
                 return None
             if chunk is None or len(chunk) != CHUNK:

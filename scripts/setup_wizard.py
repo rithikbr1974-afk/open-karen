@@ -64,7 +64,7 @@ def yes(prompt, default=True):
 def read_env():
     env = {}
     if os.path.exists(".env"):
-        for line in open(".env", encoding="utf-8"):
+        for line in open(".env", encoding="utf-8-sig"):  # utf-8-sig: Notepad adds a BOM
             m = re.match(r"\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", line)
             if m and not m.group(2).startswith("#"):
                 env[m.group(1)] = re.sub(r"\s+#.*$", "", m.group(2))
@@ -123,9 +123,11 @@ def about_you():
     city = ask("Your city, for weather (e.g. Chennai, London, Austin)", config_value(r'^  city: "(.*)"'))
     set_config(r'^  city: ".*"', f'  city: "{city.replace(chr(34), "")}"')
     region = config_value(r'news_region: "(.*)"')
-    now = next((c for c, v in NEWS.items() if v == region), "IN")
-    code = ask(f"Country for news ({', '.join(NEWS)})", now).upper()
-    set_config(r'news_region: ".*"', f'news_region: "{NEWS.get(code, NEWS["IN"])}"')
+    now = next((c for c, v in NEWS.items() if v == region), "")  # no default country: ask until a 2-letter code
+    code = ask(f"Country for news, a 2-letter code like {', '.join(list(NEWS)[:6])}", now).upper()
+    while not re.fullmatch(r"[A-Z]{2}", code):
+        code = ask("Please enter 2 letters, e.g. US", now).upper()
+    set_config(r'news_region: ".*"', f'news_region: "hl=en-{code}&gl={code}&ceid={code}:en"')
 
 
 def keys(env):
@@ -158,6 +160,15 @@ def extras(env):
     write_env(env)
     if env.get("TELEGRAM_BOT_TOKEN"):
         print("\nTelegram: run PHONE_CHAT.bat next. It links your Telegram account (only you get answers).")
+
+
+def mic_check():
+    title("Microphone check (optional)")
+    print("Karen can list your audio devices and show the microphone level, to be sure she hears you.")
+    if yes("Run the microphone check now?", False):
+        subprocess.run([PY, "main.py", "--devices"])
+        print("\nTalk normally for 15 seconds; the level bar should move.")
+        subprocess.run([PY, "main.py", "--mic"])
 
 
 def train():
@@ -197,6 +208,7 @@ def main():
     about_you()
     keys(env)
     extras(env)
+    mic_check()
     train()
     title("All set")
     print("Start Karen with START_KAREN.bat, then say \"Karen, what's the weather?\" or press Space to talk.\n"

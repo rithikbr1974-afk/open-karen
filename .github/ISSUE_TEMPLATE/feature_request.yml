@@ -1,0 +1,19 @@
+name: Feature request
+description: An idea for Karen
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What would you like Karen to do?
+      description: A sentence you'd say to her is perfect
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why does it matter to you?
+  - type: textarea
+    id: alt
+    attributes:
+      label: Anything you tried or other tools that do it well

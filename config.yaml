@@ -76,7 +76,7 @@ cortex:                   # Karen's Cortex (core/cortex, docs/CORTEX.md): local 
 stt:
   model: small.en         # best accuracy on the user's voice (29% vs 45% word errors for base.en), ~3 s per request
   compute_type: int8
-  threads: 8
+  threads: 4
   cloud:                  # Groq Whisper first (his choice 2026-10-12; Groq ZDR on), small.en above on any failure
     model: whisper-large-v3
     timeout: 5
@@ -86,7 +86,7 @@ tts:
   voices: models/voices-v1.0.bin
   voice: af_heart
   speed: 1.0
-  volume: 0.2            # her voice loudness (1 = full); night mode multiplies it by night.volume
+  volume: 0.8            # her voice loudness (1 = full); night mode multiplies it by night.volume
 
 ui:
   planned:   # shown dimmed in the interface's Abilities panel until they are built
@@ -144,14 +144,15 @@ mcp_servers:   # each one is started over stdio; its tools are only sent to the 
     command: "{python}"
     args: [servers/pc_control/server.py]
     timeout: 300           # power mode can take a few minutes
-    env:
-      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY}"   # screen descriptions and power mode (zero-retention providers)
     triggers:   # tool groups, so a request only sends the tools it needs
       "*window*|show_desktop|press_keys|click|scroll|read_window|type_text|clipboard":
         [window, windows, desktop, minimize, minimise, maximize, maximise, switch to, snap, click, press, shortcut,
-         scroll, read this, read the, on screen, type, copy, paste, tab, menu, button, close this]
+         scroll, read this, read the, on screen, type, copy, paste, tab, menu, button, close this, go back,
+         go forward, refresh, reload, zoom, full screen, fullscreen, undo, redo, save this, save it, print, new tab,
+         close tab]
       "find_file|open_file|create_folder|move_file|delete_file":
-        [file, files, folder, document, move, rename, copy, recycle, delete, downloads, desktop, documents, pictures]
+        [file, files, folder, document, move, rename, copy, recycle, delete, downloads, desktop, documents, pictures,
+         find my, where is my, where's my]
       "brightness|dark_mode|open_settings":
         [brightness, brighter, dimmer, dark mode, light mode, settings, wifi, wi-fi, bluetooth, night light, display,
          hotspot, airplane]
@@ -165,20 +166,23 @@ mcp_servers:   # each one is started over stdio; its tools are only sent to the 
                      chat with, chats, unread, reply to]
       "operate": [click, select, choose, pick, first, second, third, last, play, song, video, music, playlist,
                   fill, form, sign in, log in, search, result, page, tab, button, menu, on screen, website, youtube,
-                  spotify, instagram, whatsapp, select the, open the, scroll]
+                  spotify, instagram, whatsapp, select the, open the, scroll, go to, visit, navigate, turn on wifi,
+                  turn off wifi, turn on bluetooth, turn off bluetooth, connect to, hotspot, airplane mode]
       "explain_error": [error, errors, exception, traceback, bug, what's wrong, not working, failed, crash, crashed,
                         warning, this error, fix this, why is it]
       "power_mode": [power mode, automate, script, organise, organize, sort my, rename all, bulk, spreadsheet, excel, csv]
-      "*": [open, close, launch, quit, app, volume, louder, quieter, softer, mute, unmute, sound, play, pause,
+      "*": [open, tile, arrange, side by side, quarters, split screen, close, launch, quit, app,volume, louder, quieter, softer, mute, unmute, sound, play, pause,
             resume, next song, previous song, skip, song, music, track, screenshot, screen, lock, battery, cpu,
             ram, memory, disk, storage, system, shut down, shutdown, restart, reboot, sleep, website, browser,
-            search the web, google, youtube]
+            search the web, google, youtube, go to, visit, navigate, slow, lagging, hanging, not responding,
+            frozen, freezing]
 
-  tuya:        # servers/tuya/server.py: his Tuya app (official cloud API, India): IR blaster remotes + robot vacuum
+  tuya:        # servers/tuya/server.py: your Tuya app (official cloud API): IR blaster remotes + robot vacuum
     label: Smart home (Tuya)
     short: Home
     command: "{python}"
     args: [servers/tuya/server.py]
+    env: {TUYA_ACCESS_ID: "${TUYA_ACCESS_ID}", TUYA_ACCESS_SECRET: "${TUYA_ACCESS_SECRET}"}
     triggers:
       "home_devices|press_remote|switch_device|power_device":
                  [tv, television, set-top, set top, settop, tata sky, stb, channel, volume, louder, quieter, mute,
@@ -226,8 +230,6 @@ mcp_servers:   # each one is started over stdio; its tools are only sent to the 
     command: "{python}"
     args: [servers/files/server.py]
     timeout: 180          # Office conversions can take a while
-    env:
-      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY}"   # describe_image only (zero-retention vision)
     triggers:
       "*": [pdf, file, files, document, doc, docx, word file, image, photo, picture, convert, merge, split, pages,
             compress, resize, upload, uploaded, attached, attachment, show me, preview, open it, summarise this,
@@ -252,8 +254,6 @@ mcp_servers:   # each one is started over stdio; its tools are only sent to the 
     command: "{python}"
     args: [servers/explore/server.py]
     timeout: 240          # research reports take about a minute
-    env:
-      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY}"   # look, reports, summaries (zero data retention)
     triggers:
       "look|camera_off": [camera, webcam, web cam, what am i holding, in my hand, holding, what do you see, can you see,
                           look at this, look at, see this, what is this, what's this, read this label, this product]
@@ -380,9 +380,8 @@ mcp_servers:   # each one is started over stdio; its tools are only sent to the 
     short: Phone
     command: "{python}"
     args: [servers/phone/server.py]
+    lazy: true            # starts when a phone request comes
     timeout: 240          # phone_operate / sending can take a minute or two
-    env:
-      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY}"   # phone_operate's step-by-step model (text only, zero retention)
     triggers:
       "whatsapp_me": [whatsapp me, send me, message me, text me on whatsapp, ping me, send it to me, send that to me,
                       to my whatsapp, on my whatsapp]
@@ -474,7 +473,7 @@ artemis:                 # the phone agent (github.com/google/artemis, installed
   timeout_s: 240         # a task is stopped after this long
 
 phone_watch:             # voice Karen says incoming calls and new messages from the paired phone (core/phonewatch.py)
-  enabled: true
+  enabled: false            # on after pairing a phone (scripts/phone_pair.py)
   calls: true            # "Alex is calling. Pick up or reject?"
   messages: true         # "WhatsApp from Mom: ..." (security codes hidden; only "New WhatsApp" while face-locked)
   apps: [com.whatsapp, com.whatsapp.w4b, com.google.android.apps.messaging]   # not Telegram: Remote's own chats
@@ -533,7 +532,7 @@ updates:                 # what Karen Remote tells him unasked: the text, then h
 
 calls:                   # the ring: CallMeBot (free) calls his Telegram and says only "Karen here. You have 2 important
                          # updates. Check our chat." Set up: Start on @CallMeBot_txtbot, then /callme to Karen
-  enabled: true          # /calls off in Telegram pauses calls, /calls on resumes
+  enabled: false         # needs CallMeBot (api2.callmebot.com/txt/login.php) + /callme in Telegram first; /calls off in Telegram pauses calls, /calls on resumes
   ring_for: [mail, event, reminder, briefing]
   quiet: "23:00-07:00"   # no calls, and updates arrive silently; a reminder that says "call me" / "wake me" still rings
   gap_min: 3             # at least this long between calls: news meanwhile waits and is counted in the next call
@@ -542,7 +541,7 @@ calls:                   # the ring: CallMeBot (free) calls his Telegram and say
   voice: en-IN-Standard-A  # CallMeBot's voice (Google "Standard" voices only)
 
 app:                     # Karen's Android app (android/): its link to the PC runs inside Remote (core/appserver.py)
-  enabled: false            # on after pairing a phone (scripts/phone_pair.py)
+  enabled: true
   port: 8788             # home Wi-Fi: <this PC's address>:8788 (Windows asks once to allow it on private networks)
   ngrok: true            # from anywhere: https://$NGROK_DOMAIN (unless WhatsApp's webhook already uses ngrok)
 
@@ -561,12 +560,14 @@ pc_control:
   apps: {}      # extra names -> exe path or command, e.g. {"vs code": code}. Start Menu apps work automatically.
   vision:
     model: deepseek/deepseek-v4.1-flash   # describes screenshots on request, via zero-data-retention providers
-  whatsapp_browser: chrome   # where WhatsApp Web is signed in, used when no WhatsApp window is open
-  screen_agent:   # operate: looks at the window (UI Automation list + screenshot) and clicks/types step by step
-    model: deepseek/deepseek-v4.1-flash   # vision-capable, via OpenRouter zero-data-retention providers
-    screenshots: true      # send a small screenshot each step (better at "the first song"); false = element list only
-    max_steps: 12
-    settle_s: 1.2          # wait after each action before looking again
+  whatsapp_browser: edge     # where WhatsApp Web is signed in, used when no WhatsApp window is open
+  screen_agent:   # operate = Karen Desk (servers/pc_control/desk.py): UI Automation elements, a marked screenshot when
+                  # needed, up to 5 actions per step. Esc or moving the mouse stops it. Private models only:
+    groq_text: [openai/gpt-oss-120b, openai/gpt-oss-20b]   # fast steps (Groq, Zero Data Retention on)
+    groq_vision: qwen/qwen3.8-27b                          # reads 1280 px screenshots in ~1 s (2026-12-20)
+    model: deepseek/deepseek-v4.1-flash   # then OpenRouter's zero-data-retention providers (needs credits)
+    max_steps: 25
+    speed: fast            # fast | balanced | careful: how quickly the mouse moves and text is typed
   power_mode:   # Open Interpreter writes and runs code (The user's choice); asks before the task and before risky steps
     python: "%LOCALAPPDATA%/Programs/Python/Python312/python.exe"   # the Python that has open-interpreter
     model: deepseek/deepseek-v4.1-flash   # via OpenRouter, zero-data-retention providers
@@ -575,7 +576,7 @@ pc_control:
 
 daily:
   city: ""                       # home city for weather and the briefing, e.g. Chennai
-  news_region: "hl=en-IN&gl=IN&ceid=IN:en"   # Google News edition (CHANGE_SETTINGS.bat sets the country)
+  news_region: "hl=en-US&gl=US&ceid=US:en"   # Google News edition (CHANGE_SETTINGS.bat sets the country)
 
 files:
   read_chars: 12000       # how much of a file's text the AI gets at once

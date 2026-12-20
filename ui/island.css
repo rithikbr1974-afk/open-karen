@@ -42,7 +42,7 @@ kbd { flex: none; font: 600 10px/1 "Segoe UI Variable Text", "Segoe UI", sans-se
   background: var(--surface); cursor: pointer; transition: background .15s, transform .1s; }
 .btn svg { width: 18px; height: 18px; fill: none; stroke: var(--icon); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .btn:hover { background: var(--surface-2); }
-.btn:active, .ctl:active, .tile:active, .acts button:active { transform: scale(.94); }
+.btn:active, .ctl:active, .acts button:active { transform: scale(.94); }
 .btn.solid { background: #fff; }
 .btn.solid svg { stroke: #0a0a0c; }
 .btn.solid:hover { background: #e8e8ed; }
@@ -155,24 +155,6 @@ input[type=range]:focus { outline: none; }
 .typing i:nth-child(3) { animation-delay: .3s; }
 @keyframes bob { 0%, 60%, 100% { transform: none; opacity: .4; } 30% { transform: translateY(-3px); opacity: 1; } }
 
-/* ---- quick actions: a quiet 4-column grid of icon tiles */
-#chips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.tile { border: 0; background: var(--surface); border-radius: 14px; height: 62px; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; gap: 6px; cursor: pointer; min-width: 0; padding: 0 4px;
-  opacity: 0; animation: in .3s var(--ease) forwards; transition: background .15s, transform .1s; }
-.tile svg { width: 19px; height: 19px; fill: none; stroke: var(--icon); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.tile span { font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-.tile:hover { background: var(--surface-2); }
-.tile:hover span { color: var(--text); }
-@keyframes in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
-
-/* folded when space is short (fit()): one row of pills that scrolls sideways, with a soft edge on the right */
-body.compact #chips { display: flex; overflow-x: auto; gap: 6px; scrollbar-width: none; padding-right: 24px;
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }
-body.compact #chips::-webkit-scrollbar { display: none; }
-body.compact .tile { flex: none; height: 34px; flex-direction: row; gap: 7px; padding: 0 13px 0 11px; border-radius: 17px; }
-body.compact .tile svg { width: 16px; height: 16px; }
-body.compact .tile span { font-size: 12px; color: var(--text); }
 body.tight .vol { display: none !important; }
 body.tight #song { padding-bottom: 6px; }
 
@@ -183,5 +165,4 @@ body.tight #song { padding-bottom: 6px; }
 .maphead a { color: var(--text); opacity: .7; text-decoration: none; font-size: 12.5px; white-space: nowrap; }
 .maphead a:hover { opacity: 1; }
 #mapFrame { width: 100%; height: 300px; border: 0; border-radius: 14px; background: #1a1a1e; }
-body.mapmode #talk, body.mapmode #chips, body.mapmode #clip, body.mapmode #files, body.asking #chips, body.asking #clip { display: none; }
-body.busy #chips { display: none; }  /* while files or a copy are offered, the tiles make room */
+body.mapmode #talk, body.mapmode #clip, body.mapmode #files, body.asking #clip { display: none; }

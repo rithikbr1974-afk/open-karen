@@ -34,7 +34,7 @@ CUSTOM = """You are running on the user's Windows PC on behalf of his voice assi
 - When the task is done, reply with ONE short plain sentence saying what you did (it will be spoken aloud)."""
 
 
-FREE_MODEL = "inclusionai/ling-3.0-flash-sante:free"
+GROQ_MODEL = "openai/gpt-oss-20b"  # the old free OpenRouter model was withdrawn; Groq only with ZDR on (POWER_MODE_GROQ)
 
 
 def send(**event):
@@ -63,11 +63,15 @@ def main():
     def completions(**p):
         try:
             yield from complete(**p, extra_body=extra)
-        except Exception as e:  # out of OpenRouter credits (402): the free zero-retention model takes over
+        except Exception as e:  # out of OpenRouter credits (402): Groq takes over, if his zero-retention switch is on
             if "402" not in str(e) and "credits" not in str(e).lower():
                 raise
-            oi.llm.model = p["model"] = "openrouter/" + FREE_MODEL
-            yield from complete(**p, extra_body=extra, num_retries=4)
+            if not (os.environ.get("POWER_MODE_GROQ") and os.environ.get("GROQ_API_KEY")):
+                raise RuntimeError("OpenRouter is out of credits and the Groq fallback is off "
+                                   "(needs llm.groq_zdr: true and GROQ_API_KEY)") from e
+            oi.llm.model = p["model"] = "groq/" + GROQ_MODEL
+            oi.llm.api_key = p["api_key"] = os.environ["GROQ_API_KEY"]
+            yield from complete(**p, num_retries=4)
     oi.llm.completions = completions
 
     folders = json.loads(os.environ.get("POWER_MODE_FOLDERS", "{}"))

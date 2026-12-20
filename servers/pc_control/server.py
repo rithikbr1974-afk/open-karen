@@ -55,7 +55,13 @@ def known_folder(name):
     return path
 
 
-USER_DIRS = [p for p in dict.fromkeys(known_folder(n) for n in KNOWN_FOLDERS) if os.path.isdir(p)]
+USER_DIRS = [p for p in dict.fromkeys(os.path.realpath(known_folder(n)) for n in KNOWN_FOLDERS) if os.path.isdir(p)]
+
+
+def _inside(full, dirs):
+    """True if the (real) path is strictly inside one of the folders."""
+    low = os.path.normcase(full)
+    return any(low.startswith(os.path.normcase(d) + os.sep) for d in dirs)
 NEVER_OPEN = {".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".msi", ".msp", ".lnk",
               ".scr", ".com", ".jar", ".py", ".pyw", ".reg", ".hta", ".cpl", ".url", ".appref-ms"}
 PROTECTED = {"explorer.exe", "python.exe", "pythonw.exe", "msedgewebview2.exe", "svchost.exe", "csrss.exe",
@@ -93,8 +99,9 @@ def _type(text):
     old = _clip()
     if _clip(text):
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.3)
-        _clip(old)
+        time.sleep(0.6)  # slow apps read the clipboard late
+        if old:  # an image or files on the clipboard read as "": restoring would wipe them
+            _clip(old)
         return "pasted"
     if text.isascii():
         pyautogui.write(text, interval=0.01)
@@ -123,8 +130,10 @@ def apps():
     global _apps
     if _apps is None:
         out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
                               "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress"],
-                             capture_output=True, text=True, timeout=30, creationflags=0x08000000).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                             creationflags=0x08000000).stdout
         found = json.loads(out or "[]")
         found = found if isinstance(found, list) else [found]
         _apps = {a["Name"].lower(): ("appid", a["AppID"]) for a in found if a.get("Name") and a.get("AppID")
@@ -179,6 +188,9 @@ def _exe_names(app):
             if p.info["name"] and any(w in p.info["name"].lower() for w in words)}
 
 
+BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"}
+
+
 @mcp.tool()
 def close_app(name: str) -> str:
     """Close an app by name (also web apps like YouTube Music). Its windows are asked to close, so it can prompt
@@ -187,12 +199,21 @@ def close_app(name: str) -> str:
     exes = (_exe_names(found) if found else set()) - PROTECTED
     pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() in exes}
     title = (found or name).lower()  # installed web apps run inside the browser: match their window title too
+    browser_asked = bool(exes & BROWSERS)  # the browser itself: its windows match by process anyway
     user32 = ctypes.windll.user32
     closed = []
     for w in _windows():
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(w._hWnd, ctypes.byref(pid))
-        if pid.value in pids or (title in w.title.lower() and w.title.strip().upper() != "KAREN"):
+        try:
+            is_browser = psutil.Process(pid.value).name().lower() in BROWSERS
+        except psutil.Error:
+            is_browser = False
+        # a browser window's title is just its current tab: don't close every tab because one matches
+        # (installed web apps like YouTube Music have a window titled exactly the app name: still matched)
+        wt = w.title.lower().strip()
+        by_title = title in wt and (browser_asked or not is_browser or wt == title)
+        if pid.value in pids or by_title:
             user32.PostMessageW(w._hWnd, 0x0010, 0, 0)  # WM_CLOSE
             closed.append(w.title)
     log("close_app", f"{name} -> {found} ({len(closed)} windows)")
@@ -325,7 +346,7 @@ def find_file(name: str) -> str:
 def open_file(path: str) -> str:
     """Open a document, picture, video etc. from the user's folders with its usual app (not programs)."""
     full = resolve(path)
-    if not any(full.lower().startswith(d.lower() + os.sep) for d in USER_DIRS):
+    if not _inside(full, USER_DIRS):
         return "I can only open files from your Desktop, Documents, Downloads, Pictures, Music or Videos."
     if os.path.splitext(full)[1].lower() in NEVER_OPEN:
         return "For safety I don't open programs, scripts or shortcuts."
@@ -471,7 +492,16 @@ def restart() -> str:
 # ---------------------------------------------------------------- desktop: windows, keys, clicks
 TERMINALS = {"cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "wsl.exe", "bash.exe", "conhost.exe",
              "openconsole.exe", "mintty.exe"}
-BLOCKED_KEYS = {"win", "win+r", "win+s", "win+x", "win+q", "ctrl+esc"}  # Run / Search / Start: typed text could run commands
+WIN_KEYS = {"win", "winleft", "winright", "super", "meta", "cmd", "command"}
+BLOCKED_WITH_WIN = {"r", "s", "x", "q"}  # Run / Search / Quick menu / Copilot: typed text could run commands
+
+
+def keys_blocked(parts):
+    """Run / Search / Start shortcuts, however the Windows key is spelled (parts: the combo split on '+')."""
+    parts = set(parts)
+    if parts & WIN_KEYS and (parts <= WIN_KEYS or parts & BLOCKED_WITH_WIN):
+        return True
+    return parts == {"ctrl", "esc"} or parts == {"ctrl", "escape"}
 
 
 def _foreground_exe():
@@ -507,10 +537,28 @@ def _focus(hwnd):
     return u.GetForegroundWindow() == hwnd
 
 
+KAREN_TITLES = {"karen", "karen island", "karen island panel", "karen viewer", "mam - study"}
+
+
+def _own_window(hwnd):
+    """Karen's own windows (her process launches this server, so they belong to our parent): never a target."""
+    pid = wintypes.DWORD()
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value == os.getppid()
+
+
 def _windows():
     import pygetwindow as gw
-    return [w for w in gw.getAllWindows() if w.title.strip() and w.visible and w.width > 50
-            and w.title != "Program Manager" and _real_window(w._hWnd)]
+    out = []
+    for w in gw.getAllWindows():
+        try:
+            if (w.title.strip() and w.visible and w.width > 50 and w.title != "Program Manager"
+                    and w.title.strip().lower() not in KAREN_TITLES and _real_window(w._hWnd)
+                    and not _own_window(w._hWnd)):
+                out.append(w)
+        except Exception:  # the window closed while we looked at it
+            continue
+    return out
 
 
 def _find_window(title):
@@ -556,6 +604,63 @@ def window(title: str, action: str = "focus") -> str:
     return f"{action.replace('_', ' ').capitalize()} {w.title[:60]}."
 
 
+def tile_rects(count, left, top, width, height):
+    """Screen places for 2-4 windows: halves; one half plus two quarters; four quarters."""
+    w, h = width // 2, height // 2
+    quarters = [(left, top, w, h), (left + w, top, w, h), (left, top + h, w, h), (left + w, top + h, w, h)]
+    if count == 2:
+        return [(left, top, w, height), (left + w, top, w, height)]
+    if count == 3:
+        return [(left, top, w, height), quarters[1], quarters[3]]
+    return quarters[:count]
+
+
+@mcp.tool()
+def open_tiled(items: list[str]) -> str:
+    """Open 2 to 4 apps or websites together and arrange them on screen. items: app names or web addresses,
+    e.g. ["youtube.com", "github.com", "calculator"]."""
+    items = items[:4]
+    if len(items) < 2:
+        return "Give at least two apps or websites."
+    u = ctypes.windll.user32
+    u.SetProcessDPIAware()
+    area = wintypes.RECT()
+    u.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)  # SPI_GETWORKAREA
+    rects = tile_rects(len(items), area.left, area.top, area.right - area.left, area.bottom - area.top)
+    done, failed = [], []
+    for item, (x, y, w, h) in zip(items, rects):
+        before = {win._hWnd for win in _windows()}
+        found = None if re.match(r"^(https?://|[\w-]+(\.[\w-]+)+(/|$))", item.strip()) else match_app(item)
+        if found:
+            open_app(found)
+        elif "." in item and " " not in item.strip():
+            url = item if item.startswith(("http://", "https://")) else "https://" + item
+            # --new-window: a tab in an existing window couldn't be placed on its own
+            # no shell; quotes and spaces encoded so the address can't add Edge switches
+            os.startfile("msedge.exe", arguments="--new-window " + url.replace(" ", "%20").replace('"', "%22"))
+        else:
+            failed.append(item)
+            continue
+        win = None
+        for _ in range(32):
+            time.sleep(0.25)
+            win = next((n for n in _windows() if n._hWnd not in before), None)
+            if win:
+                break
+        win = win or (_find_window(found) if found else None)  # already open: move that one
+        if not win:
+            failed.append(item)
+            continue
+        time.sleep(0.5)  # apps move themselves while starting
+        u.ShowWindow(win._hWnd, 9)  # SW_RESTORE, or a maximized window ignores the move
+        _focus(win._hWnd)
+        u.SetWindowPos(win._hWnd, 0, x, y, w, h, 0x0040)  # SWP_SHOWWINDOW
+        done.append(found or item)
+    log("open_tiled", f"{done} failed={failed}")
+    return (f"Arranged {', '.join(done)}." if done else "Nothing was opened.") + \
+        (f" Couldn't open: {', '.join(failed)}." if failed else "")
+
+
 @mcp.tool()
 def show_desktop() -> str:
     """Minimize everything and show the desktop (run again to bring the windows back)."""
@@ -571,12 +676,12 @@ def press_keys(keys: str) -> str:
     Run, Search and Start shortcuts are blocked, and nothing is pressed into terminals."""
     import pyautogui
     combo = keys.lower().replace(" ", "").replace("windows", "win").replace("control", "ctrl")
-    if combo in BLOCKED_KEYS:
+    parts = [{"win": "winleft", "esc": "escape", "del": "delete", "pgdn": "pagedown", "pgup": "pageup"}.get(k, k)
+             for k in combo.split("+")]
+    if keys_blocked(parts):
         return "For safety I don't open Run, Search or Start with the keyboard. Use open_app instead."
     if _foreground_exe() in TERMINALS:
         return "A terminal is in front; for safety I don't press keys into terminals."
-    parts = [{"win": "winleft", "esc": "escape", "del": "delete", "pgdn": "pagedown", "pgup": "pageup"}.get(k, k)
-             for k in combo.split("+")]
     bad = [k for k in parts if k not in pyautogui.KEYBOARD_KEYS]
     if bad:
         return f"Unknown key: {', '.join(bad)}."
@@ -598,41 +703,75 @@ def _controls(root, depth=0, limit=400):
     out, stack = [], [(root, 0)]
     while stack and len(out) < limit:
         ctl, d = stack.pop(0)
-        for child in ctl.GetChildren():
-            if not child.IsOffscreen:
-                out.append(child)
-                if d < 12:
-                    stack.append((child, d + 1))
+        try:
+            children = ctl.GetChildren()
+        except Exception:  # the element vanished while we read it (COMError)
+            continue
+        for child in children:
+            try:
+                if not child.IsOffscreen:
+                    child.Name  # read now, so a dead element is skipped here and not later
+                    out.append(child)
+                    if d < 12:
+                        stack.append((child, d + 1))
+            except Exception:
+                continue
     return out
 
 
+def pick_by_name(items, want):
+    """items: (name, thing) pairs. Best match for want: exact name, else whole word(s), else substring (shortest)."""
+    want = want.lower().strip()
+    if not want:
+        return None
+    word = re.compile(r"(?<!\w)" + re.escape(want) + r"(?!\w)")
+    for test in (lambda n: n == want, lambda n: word.search(n)):
+        hits = [(n, t) for n, t in items if test(n.lower().strip())]
+        if hits:
+            return min(hits, key=lambda h: len(h[0]))[1]
+    hits = [(n, t) for n, t in items if want in n.lower()]
+    return min(hits, key=lambda h: len(h[0]))[1] if hits else None
+
+
 @mcp.tool()
-def click(name: str) -> str:
+async def click(name: str, ctx: Context) -> str:
     """Click a button, menu, tab, link or list item by the text you see on it, in the window in front.
-    Example: "Save", "File", "Downloads", "Sign in"."""
+    Example: "Save", "File", "Downloads", "Sign in". Risky ones (send, delete, buy...) ask first."""
+    import asyncio
+    from desk import RISKY
+    if RISKY.search(name):
+        answer = await ctx.elicit(message=f"Click '{name}'?", schema=Approve)
+        if not (answer.action == "accept" and answer.data.approve):
+            return "Cancelled: not clicked."
+    return await asyncio.to_thread(_click, name)
+
+
+def _click(name):
     import uiautomation as auto
     with auto.UIAutomationInitializerInThread():
         root = auto.GetForegroundControl().GetTopLevelControl()
         if _foreground_exe() in TERMINALS:
             return "A terminal is in front; for safety I don't click in terminals."
-        want = name.lower().strip()
-        found = [c for c in _controls(root) if c.Name and want in c.Name.lower()]
-        if not found:
-            return f"Nothing called '{name}' is visible in {root.Name[:60]}."
-        best = min(found, key=lambda c: (c.Name.lower() != want, len(c.Name)))
-        for getter, action in (("GetInvokePattern", "Invoke"), ("GetSelectionItemPattern", "Select"),
-                               ("GetTogglePattern", "Toggle"), ("GetExpandCollapsePattern", "Expand")):
-            try:
-                pattern = getattr(best, getter)()
-                if pattern:
-                    getattr(pattern, action)()
-                    break
-            except Exception:
-                continue
-        else:
-            best.Click(simulateMove=False)  # no accessibility action: click its centre
-        log("click", f"{best.ControlTypeName} '{best.Name[:50]}' in {root.Name[:40]}")
-        return f"Clicked {best.ControlTypeName.replace('Control', '').lower()} '{best.Name[:50]}'."
+        try:
+            items = [(c.Name, c) for c in _controls(root) if c.Name]
+            best = pick_by_name(items, name)
+            if not best:
+                return f"Nothing called '{name}' is visible in {root.Name[:60]}."
+            for getter, action in (("GetInvokePattern", "Invoke"), ("GetSelectionItemPattern", "Select"),
+                                   ("GetTogglePattern", "Toggle"), ("GetExpandCollapsePattern", "Expand")):
+                try:
+                    pattern = getattr(best, getter)()
+                    if pattern:
+                        getattr(pattern, action)()
+                        break
+                except Exception:
+                    continue
+            else:
+                best.Click(simulateMove=False)  # no accessibility action: click its centre
+            log("click", f"{best.ControlTypeName} '{best.Name[:50]}' in {root.Name[:40]}")
+            return f"Clicked {best.ControlTypeName.replace('Control', '').lower()} '{best.Name[:50]}'."
+        except Exception as e:  # the control disappeared mid-click
+            return f"Couldn't click '{name}': {type(e).__name__}."
 
 
 @mcp.tool()
@@ -673,23 +812,18 @@ def _page_text(hwnd):
     with auto.UIAutomationInitializerInThread():
         root = auto.ControlFromHandle(hwnd)
         # browsers, Word and PDF readers expose the page as a Document; Edge has several (side panes, empty web
-        # views), so read every document and keep the one with the most text
-        text, stack = "", [(root, 0)]
-        while stack:
-            ctl, depth = stack.pop(0)
+        # views), so read every document and keep the one with the most text. One FindAll query finds them all:
+        # walking the tree element by element took 6.4 s on a Wikipedia article (2026-12-20).
+        uia = auto.uiautomation._AutomationClient.instance().IUIAutomation
+        docs = root.Element.FindAll(4, uia.CreatePropertyCondition(30003, 50030))  # descendants, ControlType Document
+        text = ""
+        for i in range(docs.Length if docs else 0):
             try:
-                kids = ctl.GetChildren()
+                doc = auto.Control.CreateControlFromElement(docs.GetElement(i))
+                t = doc.GetTextPattern().DocumentRange.GetText(-1)
+                text = t if len(t) > len(text) else text
             except Exception:
-                continue
-            for k in kids:
-                if k.ControlTypeName == "DocumentControl":
-                    try:
-                        t = k.GetTextPattern().DocumentRange.GetText(-1)
-                        text = t if len(t) > len(text) else text
-                    except Exception:
-                        pass
-                if depth < 40:
-                    stack.append((k, depth + 1))
+                pass
         if len(text.strip()) < 200:  # no text pattern: gather the visible names instead
             text = "\n".join(c.Name for c in _controls(root, limit=1500) if c.Name and len(c.Name) > 2)
         title = root.Name
@@ -703,8 +837,13 @@ SECRET_LIKE = re.compile(r"^(?=.*\d)(?=.*[A-Za-z])\S{8,}$|^(sk|ghp|gho|xox[bp]|A
 
 
 def _watch_clipboard():
-    last = None
+    last, seq = None, -1
     while True:
+        now = ctypes.windll.user32.GetClipboardSequenceNumber()
+        if now == seq:  # nothing copied since the last look: don't touch the clipboard
+            time.sleep(1.5)
+            continue
+        seq = now
         text = _clip(tries=1)
         secret = SECRET_LIKE.match(text.strip()) and not text.strip().startswith(("http://", "https://"))
         if text and text != last and not secret:  # skip passwords, keys and tokens (links are fine)
@@ -877,13 +1016,13 @@ def resolve(path):
         parts = parts[1:]
     names = {k.lower(): k for k in KNOWN_FOLDERS}
     if parts and parts[0].lower() in names:
-        return os.path.join(known_folder(names[parts[0].lower()]), *parts[1:])
-    return os.path.abspath(os.path.expanduser(path))
+        return os.path.realpath(os.path.join(known_folder(names[parts[0].lower()]), *parts[1:]))
+    return os.path.realpath(os.path.expanduser(path))
 
 
 def _user_path(path, must_exist=True):
     full = resolve(path)
-    if not any(full.lower() == d.lower() or full.lower().startswith(d.lower() + os.sep) for d in USER_DIRS):
+    if not (_inside(full, USER_DIRS) or os.path.normcase(full) in (os.path.normcase(d) for d in USER_DIRS)):
         return None, "I can only work with files in these folders: " + "; ".join(USER_DIRS)
     if must_exist and not os.path.exists(full):
         return None, f"{path} doesn't exist."
@@ -911,6 +1050,8 @@ def move_file(source: str, destination: str, copy: bool = False) -> str:
     dst, err = _user_path(destination, must_exist=False)
     if err:
         return err
+    if os.path.normcase(src) in (os.path.normcase(d) for d in USER_DIRS):
+        return "I won't move or copy a whole user folder."
     if os.path.isdir(dst):
         dst = os.path.join(dst, os.path.basename(src))
     if os.path.exists(dst):
@@ -927,33 +1068,14 @@ def delete_file(path: str) -> str:
     full, err = _user_path(path)
     if err:
         return err
-    if full.lower() in (d.lower() for d in USER_DIRS):
+    if os.path.normcase(full) in (os.path.normcase(d) for d in USER_DIRS):
         return "I won't delete a whole user folder."
     send2trash(full)
     log("delete_file", full)
     return f"Moved {os.path.basename(full)} to the Recycle Bin."
 
 
-# ---------------------------------------------------------------- screen agent: operate apps and websites like a person
-INTERACTIVE = {"ButtonControl", "HyperlinkControl", "ListItemControl", "MenuItemControl", "TabItemControl",
-               "EditControl", "ComboBoxControl", "CheckBoxControl", "RadioButtonControl", "TreeItemControl",
-               "DataItemControl", "SplitButtonControl"}
-RISKY_CLICK = re.compile(r"\b(buy|purchase|order|pay|checkout|send|delete|remove|unsubscribe|subscribe|sign out|"
-                         r"log ?out|uninstall|format|transfer|post|publish|share|reply all|empty|erase)\b", re.I)
-AGENT_RULES = """You operate the user's Windows PC like a careful person, ONE action per reply, to reach the goal.
-You get the current window's elements (each clickable one has an [id]) and a screenshot.
-Reply with ONE JSON object and nothing else:
-{"thought": "<few words>", "action": "click|type|key|scroll|open_url|wait|done|fail", ...}
-- click: {"id": N}                      - type: {"id": N or null, "text": "..."} (types into that field)
-- key: {"keys": "enter" or "ctrl+l"...}   - scroll: {"direction": "down|up"}
-- open_url: {"url": "https://..."}        - wait: {} (page still loading)
-- done: {"summary": "<one short spoken sentence of what you did>"}   - fail: {"reason": "<short, spoken>"}
-Prefer clicking ids over keys. After an action, check the next screen to confirm it worked before saying done.
-Never repeat an action listed in DONE SO FAR. As soon as the main result is reached (e.g. music is playing), reply done;
-don't redo earlier steps to satisfy every word of the goal.
-Never buy, pay, send, post, delete or sign out unless the goal says so. Stop with fail if you are stuck."""
-
-
+# ---------------------------------------------------------------- screen agent (Karen Desk: desk.py)
 def _work_windows():
     """Real windows Karen may work in: everything but her own window."""
     return [w for w in _windows() if w.title.strip().upper() != "KAREN"]
@@ -966,98 +1088,14 @@ def _target_window():
     return w._hWnd if w else None
 
 
-def _snapshot(hwnd):
-    """(title, interactive elements [(id, kind, name, x, y)], texts, png) of window hwnd, brought to the front.
-    None if the window is gone. Runs in a worker thread."""
-    import uiautomation as auto
-    import mss
-    import mss.tools
-    import numpy as np
-    if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
-        return None
-    if ctypes.windll.user32.GetForegroundWindow() != hwnd:
-        _focus(hwnd)
-    with auto.UIAutomationInitializerInThread():
-        root = auto.ControlFromHandle(hwnd)
-        title = root.Name or ""
-        wr = root.BoundingRectangle
-        items, texts, seen, stack = [], [], set(), [(root, 0)]
-        while stack and len(items) < 150:
-            ctl, depth = stack.pop(0)
-            try:
-                children = ctl.GetChildren()
-            except Exception:  # COMError: the element vanished while the page changed
-                continue
-            for ch in children:
-                try:
-                    if depth < 30:
-                        stack.append((ch, depth + 1))
-                    if ch.IsOffscreen or not ch.Name:
-                        continue
-                    r = ch.BoundingRectangle
-                    if r.width() < 3 or r.height() < 3 or r.right < wr.left or r.left > wr.right \
-                            or r.bottom < wr.top or r.top > wr.bottom:
-                        continue
-                    key = (ch.Name, r.left, r.top)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    if ch.ControlTypeName in INTERACTIVE:
-                        items.append((len(items), ch.ControlTypeName[:-7].lower(), ch.Name[:80],
-                                      (r.left + r.right) // 2, (r.top + r.bottom) // 2))
-                    elif ch.ControlTypeName == "TextControl" and len(texts) < 60:
-                        texts.append(ch.Name[:100])
-                except Exception:
-                    continue  # same: skip elements that disappear mid-read
-    box = {"left": max(0, wr.left), "top": max(0, wr.top), "width": max(1, wr.width()), "height": max(1, wr.height())}
-    (shot_w, shot_h), rgb = _grab(box)
-    img = np.frombuffer(rgb, np.uint8).reshape(shot_h, shot_w, 3)
-    step = max(1, int(np.ceil(shot_w / 1024)))
-    img = np.ascontiguousarray(img[::step, ::step])
-    png = mss.tools.to_png(img.tobytes(), (img.shape[1], img.shape[0]))
-    return title, items, texts, png
-
-
-def _do(action, items, hwnd):
-    """Carry out one agent action in window hwnd. Runs in a worker thread."""
-    import pyautogui
-    kind = action.get("action")
-    if kind in ("click", "type") and action.get("id") is not None:
-        hit = next((i for i in items if i[0] == action["id"]), None)
-        if not hit:
-            return f"no element [{action['id']}] on screen"
-        pyautogui.moveTo(hit[3], hit[4], duration=0.25)  # visible cursor movement
-        pyautogui.click()
-        time.sleep(0.3)
-    if kind == "type":
-        if _foreground_exe() in TERMINALS:
-            return "refused: a terminal is in front"
-        how = _type(str(action.get("text", "")))
-        if how.startswith("failed"):
-            return how
-    elif kind == "key":
-        return press_keys(str(action.get("keys", "")))
-    elif kind == "scroll":
-        rect = wintypes.RECT()
-        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            pyautogui.moveTo((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2, duration=0.15)
-        pyautogui.scroll((1 if str(action.get("direction")).lower() == "up" else -1) * 600)
-    elif kind == "open_url":
-        url = str(action.get("url", ""))
-        webbrowser.open(url if url.startswith(("http://", "https://")) else "https://" + url)
-        time.sleep(2.5)
-    elif kind == "wait":
-        time.sleep(1.5)
-    return "ok"
-
-
 @mcp.tool()
 async def operate(goal: str, ctx: Context, window: str = "") -> str:
-    """Do something on screen like a person, step by step: look at the window, move the mouse, click buttons,
-    links and list items, type into fields, press keys, scroll. Use it for things like "play the first song in my
-    YouTube Music library", "click the second search result", "fill in this form", "open my latest email in the
-    browser". Never tell the user to click something himself; use this instead. Give the whole goal in one sentence.
-    window: optional part of the title of the window to work in (otherwise the one in front, or open_url first)."""
+    """Do a task on screen like a person: look at the windows, move the mouse, click, type, use shortcuts, scroll,
+    switch apps, open sites, read pages, across several apps. Use it for anything the other PC tools can't do in one
+    call: "play the first song in my YouTube Music library", "fill in this form", "in Excel, sort column B",
+    "find the cheapest flight on this page and tell me the price". Never tell the user to click something himself;
+    use this instead. Give the whole goal in one sentence, with every detail he said. He can stop it with Esc or by
+    moving the mouse. window: optional part of the title of the window to start in (else the one in front)."""
     import asyncio
     if window:
         found = await asyncio.to_thread(_find_window, window)
@@ -1069,70 +1107,20 @@ async def operate(goal: str, ctx: Context, window: str = "") -> str:
     return await _agent(goal, ctx, hwnd)
 
 
-async def _agent(goal, ctx, hwnd, preapproved=False):
-    """The screen-agent loop. preapproved: Karen already asked the user (send_whatsapp), so risky clicks don't ask again."""
-    import asyncio
+def _desk():
+    import desk
     sa = CFG.get("screen_agent", {})
-    history, slog = [], open(os.path.join(ROOT, "logs", "screen_actions.log"), "a", encoding="utf-8")
-    slog.write(f"\n===== {datetime.datetime.now():%Y-%m-%d %H:%M:%S} GOAL: {goal}\n")
-    result = ""
-    try:
-        for step in range(1, sa.get("max_steps", 12) + 1):
-            snap = await asyncio.to_thread(_snapshot, hwnd)
-            if snap is None:  # the window closed: carry on in whatever is in front now
-                hwnd = await asyncio.to_thread(_target_window)
-                snap = await asyncio.to_thread(_snapshot, hwnd)
-            title, items, texts, png = snap or ("(no window open)", [], [], None)
-            listing = "\n".join(f"[{i}] {k}: {n}" for i, k, n, _, _ in items) or "(no clickable elements found)"
-            content = [{"type": "text", "text": (
-                f"GOAL: {goal}\nWINDOW: {title}\nCLICKABLE ELEMENTS:\n{listing}\n"
-                f"OTHER TEXT ON SCREEN: {' | '.join(texts)[:1500]}\n"
-                f"DONE SO FAR: {'; '.join(history) or 'nothing yet'}\nYour next single action as JSON:")}]
-            if sa.get("screenshots", True) and png:
-                content.append({"type": "image_url",
-                                "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}})
-            raw = await asyncio.to_thread(chat, sa.get("model"), max_tokens=300, messages=[
-                {"role": "system", "content": AGENT_RULES}, {"role": "user", "content": content}])
-            try:
-                action = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
-            except ValueError:
-                history.append("(unreadable reply, try again)")
-                continue
-            kind = action.get("action")
-            slog.write(f"--- step {step} [{title[:60]}] {json.dumps(action, ensure_ascii=False)[:300]}\n")
-            if kind in ("done", "fail"):
-                result = action.get("summary") or action.get("reason") or ""
-                break
-            target = next((i for i in items if i[0] == action.get("id")), None)
-            if kind == "click" and target and RISKY_CLICK.search(target[2]) and not preapproved:
-                answer = await ctx.elicit(message=f"On screen: click '{target[2][:60]}'?", schema=Approve)
-                if not (answer.action == "accept" and answer.data.approve):
-                    result = f"Stopped before clicking '{target[2][:60]}', as you said no."
-                    break
-            what = f"{kind} '{target[2][:40]}'" if target else f"{kind} {action.get('url') or action.get('keys') or action.get('text') or ''}".strip()
-            if kind == "click" and sum(h.startswith(what + " ->") for h in history) >= 2:
-                history.append(f"(skipped: {what} was already done twice; the goal is probably reached, say done)")
-                continue  # it was going round in circles (Home -> Library -> Home...)
-            try:
-                outcome = await asyncio.to_thread(_do, action, items, hwnd)
-            except Exception as e:  # pyautogui's fail-safe: the user slammed the mouse into a screen corner
-                result = "Stopped: you moved the mouse into a corner." if "FailSafe" in type(e).__name__ else \
-                    f"Stopped: {type(e).__name__}."
-                break
-            history.append(f"{what} -> {outcome}")
-            await asyncio.sleep(sa.get("settle_s", 1.2))  # let the page react before looking again
-            # stay in this window unless our own action opened another one (a browser, a dialog)
-            fg = ctypes.windll.user32.GetForegroundWindow()
-            if fg != hwnd and kind in ("click", "key", "open_url", "type") and \
-                    fg in {w._hWnd for w in await asyncio.to_thread(_work_windows)}:
-                hwnd = fg
-        else:
-            result = f"I stopped after {sa.get('max_steps', 12)} steps without finishing."
-    finally:
-        slog.write(f"--- result: {result}\n")
-        slog.close()
-    log("operate", f"{goal[:80]} -> {len(history)} actions")
-    return result or "Done."
+    llm = (yaml.safe_load(open(os.path.join(ROOT, "config.yaml"), encoding="utf-8")) or {}).get("llm", {})
+    text, vision = desk.chains(CFG, llm)
+    return desk.DeskAgent(sys.modules[__name__], desk.make_chat(text), desk.make_chat(vision),
+                          max_steps=sa.get("max_steps", 25), speed=sa.get("speed", "balanced"))
+
+
+async def _agent(goal, ctx, hwnd, preapproved=False):
+    """The screen agent. preapproved: Karen already asked (send_whatsapp), so risky clicks don't ask again."""
+    result = await _desk().run(goal, ctx, hwnd, preapproved)
+    log("operate", f"{goal[:80]} -> {result[:100]}")
+    return result
 
 
 def _clip_file(path):
@@ -1193,10 +1181,10 @@ async def send_whatsapp_file(contact: str, path: str, ctx: Context, caption: str
     uploads = os.path.join(ROOT, "data", "uploads")
     places = [resolve(path)] + ([] if os.path.isabs(path) else
                                 [os.path.join(uploads, path), os.path.join(known_folder("Documents"), "Karen", path)])
-    full = next((p for p in places if os.path.isfile(p)), None)
+    full = next((p for p in map(os.path.realpath, places) if os.path.isfile(p)), None)
     if not full:
         return f"I can't find the file {path}."
-    if not any(full.lower().startswith(d.lower() + os.sep) for d in USER_DIRS + [uploads]):
+    if not _inside(full, USER_DIRS + [os.path.realpath(uploads)]):
         return "I can only send files from your user folders or files you added."
     found = await _whatsapp_window()
     if not found:
@@ -1249,10 +1237,17 @@ async def power_mode(task: str, ctx: Context) -> str:
     env = dict(os.environ, POWER_MODE_MAX_RUNS=str(pm.get("max_steps", 8)), POWER_MODE_MODEL=pm.get("model", ""),
                POWER_MODE_FOLDERS=json.dumps({n: known_folder(n) for n in KNOWN_FOLDERS}),
                PYTHONIOENCODING="utf-8")
+    try:  # the fallback model is Groq's, only with zero data retention on (same rule as servers/openrouter.py)
+        llm = (yaml.safe_load(open(os.path.join(ROOT, "config.yaml"), encoding="utf-8")) or {}).get("llm", {})
+    except OSError:
+        llm = {}
+    env["POWER_MODE_GROQ"] = "1" if llm.get("groq_zdr") and os.environ.get("GROQ_API_KEY") else ""
+    os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+    errlog = open(os.path.join(ROOT, "logs", "power_mode.log"), "ab")  # its stderr (tracebacks) goes in the log
     proc = await asyncio.create_subprocess_exec(python, os.path.join(os.path.dirname(__file__), "power_mode.py"),
                                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                                                stderr=asyncio.subprocess.DEVNULL, env=env,
-                                                creationflags=0x08000000)
+                                                stderr=errlog, env=env, creationflags=0x08000000)
+    errlog.close()  # the child holds its own copy
     proc.stdin.write((task.replace("\n", " ") + "\n").encode())
     await proc.stdin.drain()
     result, steps = "", 0
@@ -1265,7 +1260,10 @@ async def power_mode(task: str, ctx: Context) -> str:
             line = raw.decode("utf-8", "replace").rstrip()
             if not line.startswith("@@KAREN "):
                 continue
-            ev = json.loads(line[8:])
+            try:
+                ev = json.loads(line[8:])
+            except ValueError:
+                continue
             kind = ev.get("event")
             if kind == "code":
                 steps = ev["step"]
@@ -1287,8 +1285,16 @@ async def power_mode(task: str, ctx: Context) -> str:
     except asyncio.TimeoutError:
         result = f"Power mode ran out of time after {steps} steps."
     finally:
-        if proc.returncode is None:
-            proc.kill()
+        if proc.returncode is None:  # kill the whole tree: Open Interpreter's Jupyter kernel is a child
+            try:
+                tree = psutil.Process(proc.pid).children(recursive=True)
+            except psutil.Error:
+                tree = []
+            for p in tree + [proc]:
+                try:
+                    p.kill()
+                except (psutil.Error, ProcessLookupError):
+                    pass
         plog.write(f"--- result: {result}\n")
         plog.close()
     log("power_mode", f"{task[:80]} -> {steps} steps")

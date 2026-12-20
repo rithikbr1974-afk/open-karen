@@ -17,6 +17,14 @@ TASK_START = re.compile(r"^(please |can you |could you |karen,? )*(send|create|m
                         r"search|read|show|open|schedule|book|reply|forward|move|list|write|update|cancel)\b", re.I)
 
 
+def hit(key, words):
+    """Is trigger `key` in the lower-cased request? Short keys (3 letters or fewer) must be whole words (a plural is
+    fine): "ac" matched "actually", "app" "appointment", "fan" "fantastic", and each false hit sent extra tool schemas
+    into Groq's 8K tokens/minute. Longer keys stay word starts ("remind" -> "reminders", "open" -> "OpenChat")."""
+    tail = r"(?:e?s)?(?!\w)" if len(key) <= 3 else ""
+    return re.search(rf"\b{re.escape(key)}{tail}", words) is not None
+
+
 class Tools:
     def __init__(self, servers, confirm, log=print, max_result_chars=2500, ask=None):
         """ask(question) -> bool answers a server's mid-task question (MCP elicitation), e.g. Karen's spoken yes/no."""
@@ -30,6 +38,7 @@ class Tools:
         self.tools = {}    # "server__tool" -> {"server", "name", "schema", "group"}
         self.clients = {}
         self.on_change = None  # called when a server finishes starting
+        self.on_progress = None  # (server, message): a long tool's step (the screen agent's "clicking Search...")
         self.specs = servers or {}
         self._waking = threading.Lock()
         for name, spec in self.specs.items():
@@ -173,7 +182,7 @@ class Tools:
         for name, spec in self.specs.items():
             trig = spec.get("triggers") or []
             for group, keys in (trig.items() if isinstance(trig, dict) else [("*", trig)]):
-                if any(re.search(rf"\b{re.escape(k)}", words) for k in keys):
+                if any(hit(k, words) for k in keys):
                     groups.add((name, group))
         # a request right after start-up: wait for the servers it needs instead of answering without tools
         # (the send-everything fallback doesn't wake sleeping servers: a vague task shouldn't start all of them)
@@ -193,7 +202,7 @@ class Tools:
         for name, spec in self.specs.items():
             trig = spec.get("triggers") or []
             for group, keys in (trig.items() if isinstance(trig, dict) else [("*", trig)]):
-                if any(re.search(rf"\b{re.escape(k)}", words) for k in keys):
+                if any(hit(k, words) for k in keys):
                     groups.add((name, group))
         self._wake({server for server, _ in groups})
         return {g for g in groups if any((t["server"], t["group"]) == g for t in self.tools.values())}
@@ -231,7 +240,15 @@ class Tools:
         spec = self.specs[t["server"]]
         timeout = spec.get("timeout", 90)
         args = dict(args or {}, **{k: os.path.expandvars(str(v)) for k, v in (spec.get("inject") or {}).items()})
-        fut = asyncio.run_coroutine_threadsafe(self.clients[t["server"]].call_tool(t["name"], args), self.loop)
+        async def progress(done, total, message):
+            if message and self.on_progress:
+                try:
+                    self.on_progress(t["server"], message)
+                except Exception:
+                    pass  # showing progress must never break the tool call
+
+        fut = asyncio.run_coroutine_threadsafe(
+            self.clients[t["server"]].call_tool(t["name"], args, progress_callback=progress), self.loop)
         try:
             result = fut.result(timeout)
         except Exception as e:

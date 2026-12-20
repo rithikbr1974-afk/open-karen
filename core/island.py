@@ -41,6 +41,28 @@ shell32.DragFinish.argtypes = [wt.HANDLE]
 shell32.DragAcceptFiles.argtypes = [wt.HWND, wt.BOOL]
 user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
 user32.GetCursorInfo.argtypes = [ctypes.c_void_p]
+# The default restype is a 32-bit int: it cut 64-bit handles in half (crash.log: access violations in _thread).
+kernel32.GetModuleHandleW.restype = wt.HMODULE
+kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+user32.LoadCursorW.restype = wt.HANDLE
+user32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+user32.RegisterClassExW.restype = wt.ATOM
+user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetForegroundWindow.restype = wt.HWND
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.restype = ctypes.c_long
+user32.UpdateLayeredWindow.argtypes = [wt.HWND, wt.HDC, ctypes.c_void_p, ctypes.c_void_p, wt.HDC, ctypes.c_void_p,
+                                       wt.COLORREF, ctypes.c_void_p, wt.DWORD]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+user32.MsgWaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.c_void_p, wt.BOOL, wt.DWORD, wt.DWORD]
+user32.PeekMessageW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.UINT, wt.UINT]
+user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+user32.DispatchMessageW.restype = ctypes.c_ssize_t
+user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
 
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 FILL = (10, 10, 12)  # the capsule and the panel page share this colour (#0a0a0c), so the panel blends into the card
@@ -210,7 +232,7 @@ class Capsule:
         """Physical screen rect of the card while it is fully open, or None."""
         with self.lock:
             view = dict(self.view)
-        if view.get("mode") != "card" or (self.w.target, self.h.target) != (view.get("w", 440), view.get("h", 300)):
+        if view.get("mode") != "card" or (self.w.target, self.h.target) != (view.get("w", 360), view.get("h", 300)):
             return None  # not open, or the draw thread hasn't picked up the new size yet
         if not (self.w.done() and self.h.done()):
             return None
@@ -256,16 +278,25 @@ class Capsule:
         msg = wt.MSG()
         last_hover = 0.0
         drawn = None
+        seen = set()
         while True:
-            moving = self._animate()
-            sig = self._signature()
-            if moving or self._live() or sig != drawn:  # a still card isn't redrawn (the call card costs ~20 ms)
-                self._draw()
-                drawn = sig
-            if time.time() - last_hover > 0.1:
-                last_hover = time.time()
-                self._check_hover()
-            timeout = 16 if moving or self._smooth() else 50 if self._live() else 120
+            try:
+                moving = self._animate()
+                sig = self._signature()
+                if moving or self._live() or sig != drawn:  # a still card isn't redrawn (the call card costs ~20 ms)
+                    self._draw()
+                    drawn = sig
+                if time.time() - last_hover > 0.1:
+                    last_hover = time.time()
+                    self._check_hover()
+                timeout = 16 if moving or self._smooth() else 50 if self._live() else 120
+            except Exception as e:  # one bad frame must not kill the capsule and the hotkeys; log each kind once
+                timeout = 120
+                key = (type(e).__name__, str(e)[:80])
+                if key not in seen:
+                    seen.add(key)
+                    import traceback
+                    traceback.print_exc()
             user32.MsgWaitForMultipleObjects(0, None, False, timeout, 0x04FF)
             while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                 user32.TranslateMessage(ctypes.byref(msg))
@@ -360,7 +391,7 @@ class Capsule:
         v, ex = self.view, self.extras
         mode = v.get("mode")
         if mode == "card":
-            return v.get("w", 440), v.get("h", 300), 26
+            return v.get("w", 360), v.get("h", 300), 26
         if self.dragging:
             return 340, 64, 32
         if mode in ("call", "alert"):
@@ -372,11 +403,11 @@ class Capsule:
         if mode == "think":
             return 120, 32, 16
         if mode == "speak":
-            lines = self._wrap(v.get("text", ""), 400)
-            return (440, 26 + 19 * len(lines), 20) if lines else (150, 32, 16)
+            lines = self._wrap(v.get("text", ""), 320)
+            return (360, 26 + 19 * len(lines), 20) if lines else (150, 32, 16)
         if mode == "notice":
-            lines = self._wrap(v.get("text", ""), 400)
-            return 440, 26 + 19 * max(1, len(lines)), 20
+            lines = self._wrap(v.get("text", ""), 320)
+            return 360, 26 + 19 * max(1, len(lines)), 20
         music, rec, timer = ex.get("music"), ex.get("recording"), ex.get("timer")
         if music and music.get("peek", 0) > time.time():
             return 330, 40, 20
@@ -545,7 +576,7 @@ class Capsule:
                 y = cy - 2.5 * u * phase
                 d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, int(alpha * (0.35 + 0.65 * phase))))
         elif mode in ("speak", "notice"):
-            lines = self._wrap(view.get("text", ""), 400)
+            lines = self._wrap(view.get("text", ""), 320)
             if not lines:
                 self._bars(d, (W / 2 - 40 * u, W / 2 + 40 * u), cy, 9 * u, u, white, self.levels[-12:])
             for i, line in enumerate(lines):
@@ -683,7 +714,7 @@ class Island:
         self.panel_ready = threading.Event()
         self.open = False  # the card is open (clicked, a confirm, a map)
         self.opened_by = ""  # "click" | "confirm" | "map"
-        self.card = (440, 300)
+        self.card = (360, 300)
         self.state = "sleeping"
         self.reply_until = 0.0
         self.blurred = 0.0
@@ -825,7 +856,7 @@ class Island:
         self._place_panel(False)
         self._give_focus_back()
         if self.opened_by == "map":
-            self.card = (440, self.card[1])
+            self.card = (360, self.card[1])
         self.panel_call("closed")
         self._show_state()
 

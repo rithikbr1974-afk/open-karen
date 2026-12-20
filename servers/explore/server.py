@@ -70,14 +70,21 @@ class Camera:
         return self.frame is not None
 
     def _read(self, cap):
-        while self.cap is cap:
-            ok, frame = cap.read()
-            if ok:
-                self.frame, self.frames = frame, self.frames + 1
-            if time.time() - self.last_use > CFG.get("camera_on_s", 60):
-                self.off()
-        cap.release()  # only this thread touches the device, so it's never released mid-read
-        log("camera", "off")
+        try:
+            while self.cap is cap:
+                ok, frame = cap.read()
+                if ok:
+                    self.frame, self.frames = frame, self.frames + 1
+                else:
+                    time.sleep(0.05)  # don't spin on a failing camera
+                if time.time() - self.last_use > CFG.get("camera_on_s", 60):
+                    self.off()
+        finally:  # even if cv2 crashed: free the camera (LED off) and drop the stale frame
+            cap.release()  # only this thread touches the device, so it's never released mid-read
+            with self.lock:
+                if self.cap is cap:
+                    self.cap, self.frame = None, None
+            log("camera", "off")
 
     def off(self):
         with self.lock:

@@ -51,6 +51,16 @@ def fetch(url):
         return r.read()
 
 
+def fetch_or_none(url):
+    try:
+        return fetch(url)
+    except OSError:  # URLError, timeouts and socket errors are all OSError
+        return None
+
+
+OFFLINE = "I can't reach the {} service right now (offline?)."
+
+
 # ---------------------------------------------------------------- weather
 @mcp.tool()
 def weather(place: str = "", days: int = 1) -> str:
@@ -58,7 +68,10 @@ def weather(place: str = "", days: int = 1) -> str:
     place = place.strip() or CFG.get("city", "")
     if not place:
         return "I don't know your city yet. Ask the user which city, and use it as the place."
-    geo = json.loads(fetch("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + urllib.parse.quote(place)))
+    raw = fetch_or_none("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + urllib.parse.quote(place))
+    if raw is None:
+        return OFFLINE.format("weather")
+    geo = json.loads(raw)
     if not geo.get("results"):
         return f"I couldn't find a place called {place}."
     g = geo["results"][0]
@@ -66,7 +79,10 @@ def weather(place: str = "", days: int = 1) -> str:
         "latitude": g["latitude"], "longitude": g["longitude"], "timezone": "auto", "forecast_days": max(1, min(days, 7)),
         "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
         "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"})
-    w = json.loads(fetch("https://api.open-meteo.com/v1/forecast?" + q))
+    raw = fetch_or_none("https://api.open-meteo.com/v1/forecast?" + q)
+    if raw is None:
+        return OFFLINE.format("weather")
+    w = json.loads(raw)
     c, d = w["current"], w["daily"]
     out = [f"{g['name']}, {g.get('admin1', g.get('country', ''))}: now {c['temperature_2m']:.0f}°C "
            f"(feels {c['apparent_temperature']:.0f}°C), {WMO.get(c['weather_code'], 'unknown')}, "
@@ -85,7 +101,10 @@ def news(topic: str = "", count: int = 5) -> str:
     region = CFG.get("news_region", "hl=en-IN&gl=IN&ceid=IN:en")
     url = ("https://news.google.com/rss/search?q=" + urllib.parse.quote(topic) + "&" + region) if topic.strip() \
         else "https://news.google.com/rss?" + region
-    items = ET.fromstring(fetch(url)).findall("./channel/item")[:max(1, min(count, 10))]
+    raw = fetch_or_none(url)
+    if raw is None:
+        return OFFLINE.format("news")
+    items = ET.fromstring(raw).findall("./channel/item")[:max(1, min(count, 10))]
     if not items:
         return f"No news found about {topic}."
     lines = []
@@ -101,7 +120,7 @@ def news(topic: str = "", count: int = 5) -> str:
 def _due(when):
     when = when.strip().replace(" ", "T")
     dt = datetime.datetime.fromisoformat(when)
-    return dt.replace(tzinfo=None)
+    return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
 
 
 @mcp.tool()
@@ -152,6 +171,8 @@ def list_reminders() -> str:
 @mcp.tool()
 def cancel_reminder(which: str) -> str:
     """Cancel a reminder or timer by its number or by words from its text ("all" cancels everything)."""
+    if which.strip().lower() != "all" and len(which.strip()) < 3 and not which.strip().isdigit():
+        return "Which reminder should I cancel? Tell me its number or a few words from it."
     items = load(REMINDERS, [])
     open_items = [r for r in items if not r["done"]]
     hit = open_items if which.strip().lower() == "all" else \
@@ -213,6 +234,8 @@ def recall(about: str = "") -> str:
 @mcp.tool()
 def forget(fact: str) -> str:
     """Delete remembered facts that contain these words."""
+    if len(fact.strip()) < 3:
+        return "Which fact should I forget? Tell me a few words from it."
     facts = load(MEMORY, [])
     keep = [f for f in facts if fact.lower() not in f["fact"].lower()]
     save(MEMORY, keep)
@@ -246,6 +269,8 @@ def todo_list(include_done: bool = False) -> str:
 @mcp.tool()
 def complete_todo(which: str) -> str:
     """Tick off a to-do item by its number or words from it ("all" ticks everything)."""
+    if which.strip().lower() != "all" and len(which.strip()) < 3 and not which.strip().isdigit():
+        return "Which to-do should I tick off? Tell me its number or a few words from it."
     data = load(NOTES, {"todos": [], "notes": []})
     hits = [t for i, t in enumerate(data["todos"], 1) if not t["done"] and
             (which.strip().lower() == "all" or which.strip() == str(i) or which.lower() in t["item"].lower())]

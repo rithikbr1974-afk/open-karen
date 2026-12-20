@@ -82,8 +82,10 @@ def save_state(**kw):
     st = load_state()
     st.update(kw)
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    with open(STATE, "w", encoding="utf-8") as f:
+    tmp = f"{STATE}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f)
+    os.replace(tmp, STATE)  # atomic: a crash half-way never corrupts the state
 
 
 def clock(s):
@@ -1083,8 +1085,8 @@ def past_meetings(query: str = "") -> str:
 @mcp.tool()
 def meeting_followup_email(meeting: str = "") -> str:
     """The notes of a meeting, to write a follow-up email (thanks, summary, decisions, action items with owners and
-    dates). meeting: which one (words, like past_meetings); empty = the last meeting. Then draft it with
-    draft_gmail_message; send only if he asks to."""
+    dates). meeting: which one (words, like past_meetings); empty = the last meeting. Then show him the email;
+    send it with send_gmail_message only when he says to (Karen asks him yes/no first)."""
     if meeting:
         notes = past_meetings(meeting)
         if notes.startswith("No "):
@@ -1097,7 +1099,8 @@ def meeting_followup_email(meeting: str = "") -> str:
             return "The last meeting has no finished notes yet."
     return (notes + "\n\nWrite a short follow-up email from these notes: a one-line thanks, a 2-3 sentence summary, the "
             "decisions, and the action items with who and when. Plain and friendly, nothing made up. If he didn't say "
-            "who it goes to, ask. Save it as a draft (draft_gmail_message) and tell him; send only when he says send.")
+            "who it goes to, ask. Read it out to him; there is no draft tool, so send it (send_gmail_message) only "
+            "when he says send.")
 
 
 def last_meeting():

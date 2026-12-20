@@ -24,8 +24,11 @@ def load(name, default):
 
 def save(name, value):
     os.makedirs(DATA, exist_ok=True)
-    with open(os.path.join(DATA, name), "w", encoding="utf-8") as f:
+    path = os.path.join(DATA, name)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(value, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)  # atomic: a crash half-way never corrupts the file
 
 
 def money(x):
@@ -120,6 +123,8 @@ def countdowns() -> str:
 @mcp.tool()
 def remove_countdown(event: str) -> str:
     """Delete a saved countdown by its name."""
+    if len(event.strip()) < 3:
+        return "Which countdown should I remove? Tell me its name."
     items = load("countdowns.json", [])
     keep = [c for c in items if event.lower() not in c["event"].lower()]
     save("countdowns.json", keep)

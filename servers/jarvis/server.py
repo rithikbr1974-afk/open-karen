@@ -745,11 +745,15 @@ def _start(kind, name, args, ext):
     n = 2
     while os.path.exists(path):
         path, n = os.path.join(REC_DIR, f"{base} ({n}){ext}"), n + 1
-    proc = subprocess.Popen([_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", *args, path],  # fixed args, no shell
-                            stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
+    os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+    errlog = os.path.join(ROOT, "logs", f"ffmpeg_{kind}.log")  # a pipe nobody reads fills up and stalls ffmpeg
+    with open(errlog, "wb") as ef:
+        proc = subprocess.Popen([_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", *args, path],  # fixed args, no shell
+                                stdin=subprocess.PIPE, stderr=ef, creationflags=0x08000000)
     time.sleep(1.5)
     if proc.poll() is not None:
-        why = proc.stderr.read().decode(errors="replace").strip()
+        with open(errlog, encoding="utf-8", errors="replace") as ef:
+            why = ef.read().strip()
         if kind == "camera" and re.search(r"Could not run graph|I/O error|busy|in use", why, re.I):
             return ("The camera is busy: the Camera app or Karen's look is using it. Close the Camera app (or say "
                     "camera off) and ask again.")

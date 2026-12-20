@@ -15,6 +15,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 
 import yaml
 from dotenv import load_dotenv
@@ -23,6 +24,8 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv()
 os.environ["PATH"] = os.path.abspath("tools") + os.pathsep + os.environ.get("PATH", "")  # bundled uv/uvx (Google tools)
 os.environ.setdefault("UV_PYTHON_INSTALL_DIR", os.path.abspath(".python"))  # the Python SETUP.bat installed, so uvx starts offline
+os.environ.setdefault("UV_LINK_MODE", "copy")
+os.environ.setdefault("UV_CACHE_DIR", os.path.abspath(".uv-cache"))
 os.makedirs("logs", exist_ok=True)
 LOG = open("logs/remote.log", "a", encoding="utf-8", buffering=1)
 if sys.stdout is None:  # pythonw at sign-in: no console
@@ -131,6 +134,14 @@ def log(tag, msg=""):
     print(line, file=LOG)
 
 
+def save_json(path, data):
+    """Atomic write (a crash half-way never leaves a broken file)."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
 def owners():
     try:
         data = json.load(open(OWNERS, encoding="utf-8"))
@@ -182,55 +193,59 @@ class Remote:
 
     def _listen(self, channel):
         for m in channel.poll():
-            if m["user"] not in owners().get(channel.name, []):
-                log("block", f"{channel.name} message from {m['name']} ({m['user']}) ignored: not paired")
-                continue
-            command = m["text"].strip().lower().replace("_", " ")
-            if command in STOP_WORDS:  # handled here, at once, even while Karen is busy with something else
-                stop_everything(channel, m["chat"])
-            elif command in ("/status", "status"):
-                channel.send(m["chat"], status_text(self.started))
-            elif command in ("/work", "/both", "/love", "/normal", "/toxic", "/lovefun", "/love fun",
-                             "/love fun toxic"):  # personality modes, switched instantly
-                from core import persona
-                key = persona.set_mode(command[1:]) if command != "/normal" else persona.clear()
-                channel.send(m["chat"], {"work": "💼 Work mode: focused and efficient, no romance.",
-                                         "both": "💼💕 Both mode: work first, with a little love.",
-                                         "love": "💕 Love mode on.",
-                                         "toxic": "😤💕 Toxic mode on. Finally you remember me. Where were you?? "
-                                                  "You're MINE now. (/normal to switch back)"}.get(key, "Back to normal Karen."))
-            elif command in ("/wrap", "/wrapup", "/wrap up"):  # the evening wrap-up, now (~30-50 s)
-                channel.send(m["chat"], "🌙 Getting your wrap-up…")
-                threading.Thread(target=self.wrap_now, args=(channel, m["chat"]), daemon=True).start()
-            elif command in ("/morning", "/brief", "/briefing"):  # the morning briefing, now
-                channel.send(m["chat"], "☀️ Getting your briefing…")
-                threading.Thread(target=self.wrap_now, args=(channel, m["chat"], "morning"), daemon=True).start()
-            elif re.match(r"/call ?me\b", command):  # set up the ring (CallMeBot) and test it
-                threading.Thread(target=self.callme, args=(channel, m), daemon=True).start()
-            elif re.match(r"/calls\b", command):  # /calls = status, /calls off = pause, /calls on = resume
-                arg = command[6:].strip()
-                if arg in ("off", "pause", "stop"):
-                    self.caller.pause(True)
-                    channel.send(m["chat"], "🔕 Calls paused. Updates still come here as messages. /calls on to resume.")
-                elif arg in ("on", "resume", "start"):
-                    self.caller.pause(False)
-                    channel.send(m["chat"], "📞 Calls on again.\n\n" + self.caller.status())
+            try:
+                if m["user"] not in owners().get(channel.name, []):
+                    log("block", f"{channel.name} message from {m['name']} ({m['user']}) ignored: not paired")
+                    continue
+                command = m["text"].strip().lower().replace("_", " ")
+                if command in STOP_WORDS:  # handled here, at once, even while Karen is busy with something else
+                    stop_everything(channel, m["chat"])
+                elif command in ("/status", "status"):
+                    channel.send(m["chat"], status_text(self.started))
+                elif command in ("/work", "/both", "/love", "/normal", "/toxic", "/lovefun", "/love fun",
+                                 "/love fun toxic"):  # personality modes, switched instantly
+                    from core import persona
+                    key = persona.set_mode(command[1:]) if command != "/normal" else persona.clear()
+                    channel.send(m["chat"], {"work": "💼 Work mode: focused and efficient, no romance.",
+                                             "both": "💼💕 Both mode: work first, with a little love.",
+                                             "love": "💕 Love mode on.",
+                                             "toxic": "😤💕 Toxic mode on. Finally you remember me. Where were you?? "
+                                                      "You're MINE now. (/normal to switch back)"}.get(key, "Back to normal Karen."))
+                elif command in ("/wrap", "/wrapup", "/wrap up"):  # the evening wrap-up, now (~30-50 s)
+                    channel.send(m["chat"], "🌙 Getting your wrap-up…")
+                    threading.Thread(target=self.wrap_now, args=(channel, m["chat"]), daemon=True).start()
+                elif command in ("/morning", "/brief", "/briefing"):  # the morning briefing, now
+                    channel.send(m["chat"], "☀️ Getting your briefing…")
+                    threading.Thread(target=self.wrap_now, args=(channel, m["chat"], "morning"), daemon=True).start()
+                elif re.match(r"/call ?me\b", command):  # set up the ring (CallMeBot) and test it
+                    threading.Thread(target=self.callme, args=(channel, m), daemon=True).start()
+                elif re.match(r"/calls\b", command):  # /calls = status, /calls off = pause, /calls on = resume
+                    arg = command[6:].strip()
+                    if arg in ("off", "pause", "stop"):
+                        self.caller.pause(True)
+                        channel.send(m["chat"], "🔕 Calls paused. Updates still come here as messages. /calls on to resume.")
+                    elif arg in ("on", "resume", "start"):
+                        self.caller.pause(False)
+                        channel.send(m["chat"], "📞 Calls on again.\n\n" + self.caller.status())
+                    else:
+                        channel.send(m["chat"], self.caller.status())
+                elif command in ("/dots", "dots"):
+                    channel.send(m["chat"], dots_text(self.dots))
+                elif command in ("/pages", "pages"):
+                    channel.send(m["chat"], pages_text())
+                elif re.match(r"/reel[ _]?turbo\b", m["text"].strip(), re.I):  # MoneyPrinterTurbo video
+                    self.reelturbo.start(re.sub(r"^/reel[ _]?turbo\s*", "", m["text"].strip(), flags=re.I).strip(), m["chat"])
+                elif re.match(r"/reels?\b", command):  # make an Instagram reel now (optional topic); /reels works too
+                    self.reels.start(re.sub(r"^/reels?\s*", "", m["text"].strip(), flags=re.I).strip() or None, chat=m["chat"])
+                elif m.get("button"):
+                    self.tapped(channel, m)
+                elif self.answers is not None and m["chat"] == self.chat:  # the reply to "…? yes/no"
+                    self.answers.put(m["text"])
                 else:
-                    channel.send(m["chat"], self.caller.status())
-            elif command in ("/dots", "dots"):
-                channel.send(m["chat"], dots_text(self.dots))
-            elif command in ("/pages", "pages"):
-                channel.send(m["chat"], pages_text())
-            elif re.match(r"/reel[ _]?turbo\b", m["text"].strip(), re.I):  # MoneyPrinterTurbo video
-                self.reelturbo.start(re.sub(r"^/reel[ _]?turbo\s*", "", m["text"].strip(), flags=re.I).strip(), m["chat"])
-            elif re.match(r"/reels?\b", command):  # make an Instagram reel now (optional topic); /reels works too
-                self.reels.start(re.sub(r"^/reels?\s*", "", m["text"].strip(), flags=re.I).strip() or None, chat=m["chat"])
-            elif m.get("button"):
-                self.tapped(channel, m)
-            elif self.answers is not None and m["chat"] == self.chat:  # the reply to "…? yes/no"
-                self.answers.put(m["text"])
-            else:
-                self.inbox.put((channel, m))
+                    self.inbox.put((channel, m))
+            except Exception as e:  # a failed send (network blip) must not end the listener for good
+                log("error", f"{channel.name} listener: {e!r}")
+                time.sleep(5)
 
     def channel_of(self, chat):
         """The channel a chat id belongs to (Karen's own WhatsApp uses his number; Telegram ids are numbers)."""
@@ -414,7 +429,7 @@ class Remote:
             return channel.send(m["chat"], "🔕 Calls paused. /calls on to resume.")
         if not re.fullmatch(r"@\w{4,32}|\+\d{8,15}", user.replace(" ", "")):
             return channel.send(m["chat"], "Send /callme with your Telegram username (like /callme @yourname) or "
-                                           "your number with the country code (/callme +91...). Your Telegram has "
+                                           "your number with the country code (/callme +1555...). Your Telegram has "
                                            "no username yet: add one in Telegram > Settings, or use the number.")
         self.caller.set_user(user.replace(" ", ""))
         self.caller.pause(False)
@@ -437,25 +452,28 @@ class Remote:
         r = self.cfg.get("remote", {})
         every = self.updates.get("mail_min") or r.get("mail_check_min", 15)
         next_mail = time.time() + 120  # give the tool servers time to start
-        while True:
+        def step(name, fn, *args):  # one failing step must not skip the rest
             try:
-                self.resend()  # first, so what waited goes out before anything newer
-                self.due_reminders()
-                if not voice_karen_running():  # voice Karen runs scheduled Dot tasks herself while she's open
-                    self.dots.tick()
-                self.reels.tick()
-                now = time.time()
-                if now >= next_mail or next_mail - now > every * 60 + 120:  # (or the clock went back)
-                    next_mail = now + every * 60
-                    self.mail_check()
-                self.agenda()
-                self.briefing("morning")
-                self.briefing("evening")
-                if time.time() >= getattr(self, "next_alerts", 0):
-                    self.next_alerts = time.time() + 600
-                    self.alerts()
+                fn(*args)
             except Exception as e:
-                log("error", f"ticker: {e!r} {getattr(e, 'karen_failed', '')}".rstrip())
+                log("error", f"ticker {name}: {e!r} {getattr(e, 'karen_failed', '')}".rstrip())
+
+        while True:
+            step("resend", self.resend)  # first, so what waited goes out before anything newer
+            step("reminders", self.due_reminders)
+            if not voice_karen_running():  # voice Karen runs scheduled Dot tasks herself while she's open
+                step("dots", self.dots.tick)
+            step("reels", self.reels.tick)
+            now = time.time()
+            if now >= next_mail or next_mail - now > every * 60 + 120:  # (or the clock went back)
+                next_mail = now + every * 60
+                step("mail", self.mail_check)
+            step("agenda", self.agenda)
+            step("morning", self.briefing, "morning")
+            step("evening", self.briefing, "evening")
+            if time.time() >= getattr(self, "next_alerts", 0):
+                self.next_alerts = time.time() + 600
+                step("alerts", self.alerts)
             time.sleep(20)
 
     # ------------------------------------------------------------ morning briefing, evening wrap-up, alerts
@@ -484,7 +502,7 @@ class Remote:
             if self.still_starting() and (datetime.datetime.now() - self.started).total_seconds() < 300:
                 return
             # first, so a failure doesn't retry every 20 s
-            json.dump({"date": now.date().isoformat()}, open(state_path, "w", encoding="utf-8"))
+            save_json(state_path, {"date": now.date().isoformat()})
         else:
             end = time.time() + 30  # /morning or /wrap right after a start: wait a little for the tools
             while self.still_starting() and time.time() < end:
@@ -502,7 +520,7 @@ class Remote:
                                    f"read, say so in a few words.\n\n{data}")
         except Exception as e:
             if not force and "Connection" in type(e).__name__:  # no internet yet (just woke up): try again in 5 min
-                json.dump({"date": None, "retry": time.time() + 300}, open(state_path, "w", encoding="utf-8"))
+                save_json(state_path, {"date": None, "retry": time.time() + 300})
             raise
         log(kind, f"{'briefing' if kind == 'morning' else 'wrap-up'} sent ({brain.last.get('backend')})")
         reply = reply or ("Nothing planned for today." if kind == "morning" else "Nothing planned for tomorrow.")
@@ -641,7 +659,7 @@ class Remote:
             self.mail_log([dict(m, at=datetime.datetime.now().isoformat(timespec="seconds")) for m in important])
         if r.get("mail_reminders", True):
             for idea in found["ideas"]:
-                pid = str(len(self.proposals) + 1)
+                pid = uuid.uuid4().hex[:8]
                 self.proposals[pid] = idea
                 source = f"\n(from the email: {idea['subject']})" if idea["subject"] else ""
                 when = f"{idea['when']:%a %d %b}" + ("" if idea["when"].time() == datetime.time() else
@@ -746,6 +764,7 @@ class Remote:
             return
         voice_on = voice_karen_running()
         now, changed = datetime.datetime.now(), False
+        sent = set()
         for r in items:
             due = datetime.datetime.fromisoformat(r["due"])
             if r.get("done") or due > now or r.get("phoned") == r["due"]:
@@ -760,16 +779,28 @@ class Remote:
             elif rings(r) and now - due < datetime.timedelta(minutes=30):  # (hours late: the PC was asleep)
                 if not self.deliver(text, speech=("" if r.get("timer") else "Reminder: ") + r["text"],
                                     kind="reminder", urgent=urgent):
-                    return
+                    break  # (still save what was sent)
             elif not self.notify(text, silent=self.caller.quiet() and not urgent):
-                return
+                break
             r["phoned"], changed = r["due"], True
+            sent.add(r.get("id"))
             if not voice_on:
                 from core.reminders import advance
                 advance(r, now)  # daily / every N minutes / once
         if changed:
-            json.dump(items, open(path + ".tmp", "w", encoding="utf-8"), indent=1, ensure_ascii=False)
-            os.replace(path + ".tmp", path)
+            # sending took seconds: reload, and copy only what this loop changed onto the fresh file
+            try:
+                fresh = json.load(open(path, encoding="utf-8"))
+            except (OSError, ValueError):
+                fresh = items
+            mine = {r["id"]: r for r in items if "id" in r}
+            for r in fresh:
+                x = mine.get(r.get("id"))
+                if x and r.get("id") in sent:
+                    for k in ("phoned", "due", "done"):
+                        if k in x:
+                            r[k] = x[k]
+            save_json(path, fresh)
 
     def tapped(self, channel, m):
         kind, _, rest = m["button"].partition(":")

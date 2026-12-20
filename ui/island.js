@@ -23,14 +23,6 @@ const ICON = {  // 24x24 line icons, all in one neutral colour
   volLow: "M4 9h4l5-4v14l-5-4H4V9Zm12.5-.5a5 5 0 0 1 0 7",
   volOff: "M4 9h4l5-4v14l-5-4H4V9Zm13 1 5 5m0-5-5 5",
 };
-const CHIPS = [  // [label, text, send now?, icon]  prefilled ones wait for the rest of the request
-  ["Music", "Play ", false, "music"], ["Weather", "What's the weather?", true, "sun"],
-  ["Timer", "Set a timer for ", false, "timer"], ["Remind me", "Remind me to ", false, "bell"],
-  ["Map", "Show me the map of ", false, "map"], ["Emails", "Any important emails today?", true, "mail"],
-  ["To-do", "What's on my to-do list?", true, "todo"], ["Open app", "Open ", false, "apps"],
-  ["Screenshot", "Take a screenshot", true, "shot"], ["Voice memo", "Start a voice recording", true, "mic"],
-  ["Record screen", "Start a screen recording", true, "screen"], ["Meeting", "Start taking meeting notes", true, "notes"],
-];
 const APPS = [[/music\.youtube|cinhimbnkkaeohfgghhklpknlkffjgod/i, "YouTube Music"], [/spotify/i, "Spotify"],
   [/chrome/i, "Chrome"], [/edge/i, "Edge"], [/firefox/i, "Firefox"], [/zunemusic|media\.player/i, "Media Player"], [/vlc/i, "VLC"]];
 const FILE_ACTS = {  // what to offer for dropped files, by kind
@@ -43,25 +35,24 @@ const FILE_ACTS = {  // what to offer for dropped files, by kind
   media: [["Transcribe", "Transcribe the attached file"], ["Summarise", "Transcribe and summarise the attached file"]],
   other: [["What is it?", "What is the attached file?"]],
 };
-let size = [440, 0], playing = false, track = null, dragging = false, typingEl = null, toolEl = null;
+let size = [360, 0], playing = false, track = null, dragging = false, typingEl = null, toolEl = null;
 let maxH = 600;  // the tallest card that fits on his screen (Python sends the real value: Island.max_height)
 
 function fit() {  // ask Python for a card that fits the content (logical px; the card adds a 10 px margin)
   // measured at once, not in requestAnimationFrame: the panel is still hidden when it opens.
-  // Everything must fit in maxH with the action tiles visible. In order: the conversation shrinks (it scrolls inside
-  // itself, down to 96 px); then the tiles fold into one row of pills that scrolls sideways; then the volume row goes.
+  // Everything must fit in maxH. In order: the conversation shrinks (it scrolls inside itself, down to 96 px);
+  // then the volume row goes.
   const talk = $("talk"), body = document.body, budget = maxH - 22;
   const atEnd = talk.scrollHeight - talk.scrollTop - talk.clientHeight < 24;
   const others = () => $("app").scrollHeight - talk.offsetHeight;  // everything but the conversation
   const need = () => others() + (talk.childElementCount ? 96 : 0);
-  body.classList.remove("compact", "tight");
-  if (need() > budget) body.classList.add("compact");
+  body.classList.remove("tight");
   if (need() > budget) body.classList.add("tight");
   const room = Math.max(96, Math.min(300, budget - others()));
   if (talk.style.maxHeight !== `${room}px`) talk.style.maxHeight = `${room}px`;
   if (atEnd) talk.scrollTop = talk.scrollHeight;  // stay on the newest line
   edge();
-  const w = body.classList.contains("mapmode") ? 600 : 440;
+  const w = body.classList.contains("mapmode") ? 600 : 360;
   const h = Math.min(maxH, $("app").scrollHeight + 22);
   if (api() && (w !== size[0] || Math.abs(h - size[1]) > 2)) {
     size = [w, h];
@@ -80,26 +71,6 @@ function prefill(text) {  // a request that needs the rest typed: put it in the 
   $("ask").value = text;
   $("ask").focus();
   $("ask").setSelectionRange(text.length, text.length);
-}
-
-$("chips").addEventListener("wheel", (e) => {  // the folded row: the mouse wheel scrolls it sideways
-  if (!document.body.classList.contains("compact") || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
-  $("chips").scrollLeft += e.deltaY;
-  e.preventDefault();
-}, { passive: false });
-
-function chips() {
-  $("chips").innerHTML = "";
-  CHIPS.forEach(([label, text, now, icon], i) => {
-    const b = document.createElement("button");
-    b.className = "tile";
-    b.innerHTML = `${svg(ICON[icon])}<span></span>`;
-    b.querySelector("span").textContent = label;
-    b.title = now ? text : `${text}…`;
-    b.style.animationDelay = `${30 + i * 15}ms`;
-    b.onclick = () => (now ? send(text) : prefill(text));
-    $("chips").appendChild(b);
-  });
 }
 
 // ---------------------------------------------------------------- now playing
@@ -388,10 +359,9 @@ document.querySelectorAll("[data-music]").forEach((b) => {
   };
 });
 window.addEventListener("blur", () => api() && api().island_blur());
-window.addEventListener("pywebviewready", () => { chips(); api().island_ready(); });
+window.addEventListener("pywebviewready", () => api().island_ready());
 setTimeout(() => {  // opened in a normal browser: a static preview (pywebview injects its bridge after load)
   if (window.pywebview) return;
-  chips();
   document.body.classList.add("open");
   window.island.keys({ ask: "Ctrl Alt K", talk: "Ctrl Alt Space" });
   window.island.music({ title: "Aaruyire", artist: "A.R. Rahman, Chinmayi", app: "music.youtube.com", playing: true,

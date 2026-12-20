@@ -197,10 +197,10 @@ def now_playing() -> str:
 
 @mcp.tool()
 def show_map(place: str, start: str = "") -> str:
-    """ALWAYS use this to show a map, a place or directions ("open maps", "where is Marina Beach", "show me the way
-    from VIT to Katpadi station"). A small Google Map opens at the top of his screen. place: the place or destination
+    """ALWAYS use this to show a map, a place or directions ("open maps", "where is the Eiffel Tower", "show me the way
+    from the airport to the station"). A small Google Map opens at the top of his screen. place: the place or destination
     (empty = his home city). start: where directions start from (empty = just show the place)."""
-    place = place.strip() or (ALL.get("daily") or {}).get("city") or "India"
+    place = place.strip() or (ALL.get("daily") or {}).get("city") or "the world"
     if start.strip():
         q = urllib.parse.urlencode({"saddr": start.strip(), "daddr": place, "output": "embed"})
         link = "https://www.google.com/maps/dir/?" + urllib.parse.urlencode({"api": 1, "origin": start.strip(),

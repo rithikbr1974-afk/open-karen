@@ -49,7 +49,10 @@ async def login():
     path = os.path.join(STORE, "account.json")
     if not os.path.exists(path):
         return None
-    acct = json.load(open(path, encoding="utf-8"))
+    try:
+        acct = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        return None  # a corrupt account file means "sign in again", not a crash in every tool
     lg = AlexaLogin(url=acct["region"], email=acct["email"], password="", outputpath=lambda p: os.path.join(STORE, p),
                     uuid=acct["uuid"], oauth=acct.get("oauth", {}), oauth_login=True)
     await lg.login(cookies=await lg.load_cookie())
@@ -59,7 +62,10 @@ async def login():
     await lg.save_cookiefile()
     acct["oauth"] = {"access_token": lg.access_token, "refresh_token": lg.refresh_token,
                      "expires_in": lg.expires_in, "mac_dms": lg.mac_dms}
-    json.dump(acct, open(path, "w", encoding="utf-8"))
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(acct, f)
+    os.replace(tmp, path)
     state["login"] = lg
     return lg
 
@@ -200,6 +206,8 @@ async def set_brightness(name: str, level: int) -> str:
     dev, err = await find(name)
     if err:
         return err
+    if high_power(dev):
+        return f"{dev['friendlyName']} is a high-power appliance: use power_appliance instead."
     return await set_power(dev, level > 0, brightness=max(0, min(100, level)))
 
 
@@ -219,7 +227,11 @@ async def alexa_command(text: str) -> str:
     api = await echo()
     if api is None:
         return NOT_SIGNED_IN if await login() is None else "No online Echo device found."
-    await api.run_custom(text)
+    try:
+        await api.run_custom(text)
+    except Exception as e:  # AlexaPy raises on connection and login errors
+        log("alexa_command", f"FAILED {text}: {e!r}")
+        return f"Alexa didn't take that command ({type(e).__name__}). Try again, or sign in again if it keeps failing."
     log("alexa_command", text)
     return f"Sent to Alexa: {text}"
 
@@ -230,7 +242,23 @@ async def run_routine(name: str) -> str:
     api = await echo()
     if api is None:
         return NOT_SIGNED_IN if await login() is None else "No online Echo device found."
-    await api.run_routine(name)
+    from alexapy import AlexaAPI
+    try:  # AlexaPy's run_routine returns nothing when the routine doesn't exist, so look it up first
+        want = name.casefold()
+        known = [a for a in (await AlexaAPI.get_automations(await login()) or []) if isinstance(a, dict)]
+
+        def says(a):
+            t = (a.get("triggers") or [None])[0]
+            t = t.get("payload") if isinstance(t, dict) else None
+            t = t if isinstance(t, dict) else {}
+            return [t.get("utterance"), *(t.get("utterances") or [])]
+        if not any(str(a.get("name", "")).casefold() == want or want in [str(u).casefold() for u in says(a) if u]
+                   for a in known):
+            return f"I couldn't find an Alexa routine called '{name}'."
+        await api.run_routine(name)
+    except Exception as e:
+        log("run_routine", f"FAILED {name}: {e!r}")
+        return f"The Alexa routine '{name}' didn't run ({type(e).__name__})."
     log("run_routine", name)
     return f"Ran the Alexa routine '{name}'."
 

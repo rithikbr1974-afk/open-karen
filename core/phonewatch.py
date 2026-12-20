@@ -14,6 +14,7 @@ from core import adbguard
 OTP = re.compile(r"\b(otp|one.time|verification|code is|passcode|password|cvv|\d{4,8} is your)\b", re.I)
 PICK = re.compile(r"\b(pick (it )?up|answer( it| the call)?|accept|take (it|the call))\b", re.I)
 REJECT = re.compile(r"\b(reject|decline|cut (it|the call)|hang up|end (it|the call))\b", re.I)
+NEGATE = re.compile(r"\b(don'?t|do not|never|no|not)\b", re.I)
 IGNORE = re.compile(r"^\W*(no|nope|ignore( it)?|leave it|later|not now)\W*$", re.I)
 
 
@@ -54,14 +55,15 @@ class PhoneWatch:
         """While the phone rings: "pick up" / "reject" / "ignore" act at once. Returns what to say, or None."""
         if not self.ringing:
             return None
+        # "don't pick up" must not answer the call: negation and reject words are tested before pick up
+        if REJECT.search(text) or (PICK.search(text) and NEGATE.search(text)):
+            self.adb("shell", "input", "keyevent", "6")
+            self.ringing_since = 0
+            return "Call rejected."
         if PICK.search(text):
             self.adb("shell", "input", "keyevent", "5")
             self.ringing_since = 0
             return "Picked up. Talk on your phone."
-        if REJECT.search(text):
-            self.adb("shell", "input", "keyevent", "6")
-            self.ringing_since = 0
-            return "Call rejected."
         if IGNORE.search(text):
             self.ringing_since = 0
             return "Okay, I'll leave it."

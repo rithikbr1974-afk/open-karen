@@ -23,8 +23,17 @@ class Telegram:
 
     def _call(self, method, **params):
         files = params.pop("files", None)
-        r = self.http.post(API.format(token=self.token, method=method), data=params if files else None,
-                           json=None if files else params, files=files)
+        for attempt in (1, 2):
+            try:
+                r = self.http.post(API.format(token=self.token, method=method), data=params if files else None,
+                                   json=None if files else params, files=files)
+                break
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError):
+                if attempt == 2:
+                    raise
+                for v in (files or {}).values():  # a stale keep-alive connection (the PC slept): try once more
+                    if isinstance(v, tuple) and hasattr(v[1], "seek"):
+                        v[1].seek(0)
         data = r.json()
         if not data.get("ok"):
             raise RuntimeError(f"Telegram {method}: {data.get('description')}")
@@ -70,7 +79,9 @@ class Telegram:
             item = m.get(kind)
             if item:
                 item = item[-1] if kind == "photo" else item  # photos come in several sizes; the last is largest
-                name = item.get("file_name") or f"{kind.replace('_', '')}-{m['message_id']}"
+                name = os.path.basename((item.get("file_name") or "").replace("\\", "/"))  # a name, never a path
+                if name in ("", ".", ".."):
+                    name = f"{kind.replace('_', '')}-{m['message_id']}"
                 if kind == "document" and os.path.exists(os.path.join(self.download_dir, name)):
                     name = f"{m['message_id']}-{name}"  # a second "report.pdf" doesn't overwrite the first
                 files.append((item["file_id"], name))
